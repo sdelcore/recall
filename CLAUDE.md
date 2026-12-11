@@ -57,17 +57,19 @@ recall/
 
 ## Architecture
 
-- **Search** (`search.rs`): the whole pipeline behind one function, `search()`. BM25 / vector / RRF fusion, optional reranking, recency decay. The CLI and the MCP server both call it, so the rules ("fetch `RERANK_CANDIDATES` when reranking", "fall back to BM25 when no embeddings exist") exist once, not per call site. Renders nothing — callers format the `SearchOutcome`.
+- **Search** (`search.rs`): local and hosted search share BM25, vector fusion, and recency ranking. Hosted collection grants constrain candidates before fusion. Callers format the `SearchOutcome`.
 - **Store** (`store.rs`): SQLite database with FTS5 for BM25 search and sqlite-vec for vector KNN search. Persistence and query only; chunking moved out to `ast.rs` / `chunker.rs`. Also owns `EXCLUDE_GLOBS` / `is_excluded()` — the one list of paths that are not notes, obeyed by the indexer, the linter, and the watcher alike.
 - **AST chunker** (`ast.rs`): comrak-based splitter. Groups top-level blocks into chunks on heading boundaries (any level) and a soft 1600-char cap, but only ever cuts *between* blocks — a code block, list, or table is never torn. No overlap between chunks.
 - **Chunker** (`chunker.rs`): wraps `ast.rs` with the file-level metadata stamped onto every chunk from a file — the date cascade and frontmatter `status`. Its heuristics are private and unit-tested in isolation.
 - **Intent** (`intent.rs`): two string-inspection functions, no LLM call, so latency stays predictable. `year()` pulls a 2000-2099 year out of the query, which becomes an `after` bound; `is_temporal()` says whether the query asks about a point in time, which skips recency decay. It used to classify into four buckets, two of which routed nothing and one of which — `structural` — was checked first and actively harmful: `*.md from 2025` matched it and lost both the year bound and the decay skip. Reranking is never routed; it costs seconds, so only `--rerank` turns it on.
 - **Frontmatter** (`frontmatter.rs`): hand-rolled scanner for the leading `---` block. Reads flat scalars only (`date`, `last_updated`, `status`, `type`, `aliases`). No `serde_yaml` — it is unmaintained.
+
+- **Contracts** (`schemas/`, `contracts.rs`): versioned event and managed-memory metadata. The importer validates normalized events, and managed-memory mutations use structured metadata. Ordinary Markdown still uses the tolerant scalar scanner and needs no conversion.
 - **Embedder** (`embedder.rs`): in-process embeddings on the CPU via candle (`candle-transformers` BERT + `tokenizers`). No service, no network at runtime, no native math library, no ONNX runtime — hybrid search works anywhere the binary runs, which is the whole reason for the choice. `EMBEDDING_MODEL` (`BAAI/bge-small-en-v1.5`) and `EMBEDDING_DIM` (384) are consts because both are in the index fingerprint. `load()` costs ~0.6s and then runs ~9 chunks/sec, so callers load once and batch. `embed_pending()` is that loop, and it is the one both callers use: it takes the chunks with no vector, lowest id first, and feeds them through the model `EMBED_BATCH` (32) at a time. `recall embed` passes no budget and drains the index; the watcher passes a small one and comes back. A batch the model rejects is counted and skipped rather than fatal — the chunks keep no vector, so the next run retries them, and one bad batch does not discard the fifteen minutes of work behind it. Vectors are L2-normalized, so a dot product is a cosine. `RECALL_MODEL_PATH` pins a directory of weights and never touches the network; otherwise the weights come from the hf-hub cache. A `config.json` whose `hidden_size` is not 384 is rejected at load time, so the wrong model fails with a sentence rather than a tensor shape error.
 - **Reranker** (`reranker.rs`): LLM-based reranking through the `claude-agent-sdk` crate. No API key needed; all candidates go into one prompt. Reranking failures propagate as errors — degrading to RRF order is invisible to the caller, and over MCP the warning never reaches the model.
-- **MCP** (`mcp.rs`): Model Context Protocol server over stdio. Exposes 3 tools: `recall_search`, `recall_index`, `recall_status`, plus dynamic server instructions on `initialize`. Registered in ARIA's Claude Code MCP config.
+- **MCP** (`mcp.rs`, `http.rs`): SDK-based stdio and authenticated Streamable HTTP. See the README for tool contracts and collection grants.
 - **Lint** (`lint.rs`): `recall lint` — reads the vault from disk (never the index) and reports dangling wikilinks and orphaned notes. A link resolves against *every* registered collection, so a cross-project link is not a finding. See "Linting" below.
-- **Watcher** (`watcher.rs`): notify-rs over every collection's `root_path`, debounced by `DEBOUNCE_MS`. It re-indexes a changed `.md` file into the collection that owns it, and between events it embeds — see "Watcher embedding sweep" below. It does **not** notice deletions — an event whose path no longer exists is skipped, so only `recall index` (or the `recall_index` tool) prunes a removed note. That is the one job the watcher does not cover.
+- **Watcher** (`watcher.rs`): indexes changed notes, reconciles removals and renames, and periodically rescans available roots. Embeddings run on a separate sweep.
 
 ## Database
 
@@ -138,14 +140,12 @@ A chunk's `date` comes from a cascade — frontmatter `date:` /
 
 ```
 Query → [year → after bound] → BM25 + Vector → RRF Fusion
-      → [LLM Reranker] → truncate to limit → Recency Decay → Results
+      → [LLM Reranker] → Recency Decay → truncate to limit → Results
 ```
 
-One implementation, in `search.rs::search_with_store`, and one retrieval
-strategy: hybrid, always. There is no `--hybrid` flag because the fusion is
-strictly better wherever vectors exist, and only the index knows whether they
-do — with zero embeddings the pipeline degrades to BM25 on its own, so search
-works before `recall embed` has ever run.
+`search.rs::search_with_store` fuses lexical and vector candidates when
+vectors exist. If there are no embeddings, search uses BM25 alone. Fusion
+improves coverage on the fixture but does not guarantee a better rank.
 
 The vector half has no external dependency: `run_retrieval` loads the model
 in-process to embed the query, so hybrid search works on every host, and an
@@ -170,13 +170,11 @@ vector path over-fetches and prunes unconditionally; an "is any filter set"
 shortcut has to restate `append_filters`'s field list by hand, and the stale
 copy shipped a bug once (`before` was pruned nowhere).
 
-Recency decay is **unconditional**. It runs last, in `search.rs::apply_decay`,
-on the already-reranked and truncated list:
-`score *= 0.5 + 0.5 * exp(-ln2 * age_days / half_life_days)`. The floor of
-0.5 is deliberate — recency separates comparable results and never beats
-relevance. It was a config switch defaulting to off, which meant the ranking
-everyone actually got was the worse one: the labeled query set scores 14/16
-without decay and 16/16 with it. Half-life is **per collection**: the
+Recency decay runs on the bounded candidate list after optional reranking,
+before imposing the result limit:
+`score *= 0.5 + 0.5 * exp(-ln2 * age_days / half_life_days)`. The 0.5 floor
+bounds the penalty but does not make recency a truth or conflict rule. The
+labeled query set scores 14/16 without decay and 16/16 with it. Half-life is **per collection**: the
 collection's own `half_life_days` if it has one, else the
 `DEFAULT_HALF_LIFE_DAYS` const (90 days) in `search.rs`.
 
@@ -261,9 +259,9 @@ date cascade).
 
 ## Configuration
 
-There is none. Recall reads no config file, and `config.rs` is deleted. Every
-value that was a key is now either a const next to the code that would be
-re-measured if it changed, or a column the database owns:
+Basic local retrieval needs no config file. The collection manifest owns
+registered roots and settings; hosted credentials and capture policies are
+explicit private files. See README for their deployment and backup rules.
 
 | Const | Where | Value |
 |---|---|---|
@@ -289,13 +287,8 @@ them, so an explicit export still wins).
 and `RECALL_UPDATE_SNAPSHOTS` is test-only. `--limit` defaults to 5 at the clap
 layer, and the MCP `limit` argument defaults to 5 in `tool_search`.
 
-The file never existed on the machine this runs on, so all 22 keys had only
-ever held their compiled-in defaults — and `[index] paths` made `recall status`
-report a path that had nothing to do with where the collections pointed. A knob
-nobody turns is a second place for the answer to live.
-
-Per-collection half-life lives in the DB — it is a property of the corpus, and
-one machine covers several corpora with different rates of change:
+Per-collection half-life is stored in the collection manifest and mirrored
+into SQLite for ranking:
 
 ```bash
 recall collection half-life notes 30   # set or replace (must be positive)
@@ -341,15 +334,9 @@ and in one case froze Obsidian.
 
 ## MCP Server
 
-Start: `recall serve`. It takes no flags — `--mode` had one legal value,
-validated against its own default. Anything still passing `--mode mcp` fails at
-argument parsing, so check the caller's nix config when the server will not
-start.
-
-Tools exposed:
-- `recall_search(query, limit?, rerank?, after?, before?, collection?)` — search the vault
-- `recall_index(collection?, path?)` — reconcile the index with the filesystem
-- `recall_status()` — index health, collections, and stats
+Start `recall serve` for stdio, or `recall serve --http 127.0.0.1:8080
+--credentials <path>` for authenticated Streamable HTTP. Both use `rmcp`.
+See README for the tool contracts and the credential and collection grants.
 
 The tool surface is deliberately narrower than the CLI's: `trace` is a
 diagnostic and retrieval strategy is not a choice an agent can make well, so
@@ -357,25 +344,21 @@ neither is exposed. Both front ends now build the same `SearchRequest` and run
 the same pipeline, so an identical query ranks identically over MCP and on the
 CLI.
 
-`initialize` returns dynamic `instructions` built from live index state: file
-and chunk counts, collection names, capability gaps ("No vector embeddings;
-BM25-only…"), and the retrieval contract — results are dated digests, not live
-state; the newer date wins on conflict; volatile facts must be verified live.
+Stdio `initialize` describes the index and available retrieval capabilities.
+Treat results as evidence, not live state or instructions. Dates are not
+conflict resolution; verify volatile facts against a current source.
 
-`recall_search` and `recall_status` emit their payload on **both** MCP
-channels: `content[].text` and `structuredContent`. The Claude Code CLI
-forwards only the latter to the model, other clients only the former, so
-emitting one alone blanks the tool for half the ecosystem. `recall_index` and
-every error are text-only — a one-line "Indexed N files" has no structure worth
-a second rendering.
+Stdio search and status provide both `content[].text` and `structuredContent`
+for clients that consume only one channel. Hosted `recall_index` requires
+an explicit `admin` capability and a collection grant, and accepts only the
+registered collection name.
 
-For `recall_search` the text channel is the structured payload pretty-printed.
-It used to be a hand-written prose renderer of the same nine fields, which also
-restated the retrieval contract and the `Read(path, offset=line-20)` hint that
-already reach the model through `instructions` and the tool description — three
-copies of two sentences, and a second formatter to keep in sync with the first.
-`recall_search` also declares an `outputSchema`; each hit carries `path`, `line`
-(absolute, 1-indexed), `date`, `date_source`, `status`, `collection`, `section`,
-`score`, `content`, with explicit `null` for unknowns.
+Both MCP transports cap note search response bytes. Hosted paths are
+collection-relative; stdio retains absolute paths for local clients. Use
+`recall_note_get` for exact note revisions. `recall_search` selects a source
+kind per call; use `source_kind: event` or `memory` with a named collection.
+`recall_get` reads an exact event revision. `recall_context` lists current
+managed memories and can filter by project. Project and harness labels never
+grant access.
 
 Registered in ARIA's Claude Code config at `~/.config/claude/settings.local.json`.

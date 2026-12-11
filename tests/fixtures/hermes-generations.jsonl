@@ -1,0 +1,5 @@
+{"role":"session_meta","model":"fixture-model","platform":"cli","timestamp":"2026-12-02T10:02:00Z","tools":[]}
+{"role":"user","content":"Explain the sample module.","timestamp":"2026-12-02T10:02:01Z","active":0,"compacted":1}
+{"role":"assistant","content":"The sample module has one function.","timestamp":"2026-12-02T10:02:02Z","finish_reason":"stop","active":0,"compacted":1}
+{"role":"user","content":"What was the summary?","timestamp":"2026-12-02T10:02:03Z","active":1,"compacted":0}
+{"role":"assistant","content":"The sample module has one function.","timestamp":"2026-12-02T10:02:04Z","finish_reason":"stop","active":1,"compacted":0}

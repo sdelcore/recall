@@ -38,7 +38,7 @@ const HF_REPO: &str = "BAAI/bge-small-en-v1.5";
 /// Points at a directory of pinned weights. This is the seam the Nix build
 /// uses: it stages `config.json`, `tokenizer.json` and `model.safetensors` in
 /// the store and sets this, so the packaged binary never touches the network.
-const MODEL_PATH_ENV: &str = "RECALL_MODEL_PATH";
+pub(crate) const MODEL_PATH_ENV: &str = "RECALL_MODEL_PATH";
 
 /// BERT's positional embeddings stop here; longer input has to be truncated
 /// rather than rejected, because a chunk's size cap is measured in characters.
@@ -316,7 +316,10 @@ pub fn embed_pending(
         let last = first + batch.len() - 1;
         on_batch(last, total);
 
-        let texts: Vec<&str> = batch.iter().map(|(_, content)| content.as_str()).collect();
+        let texts: Vec<&str> = batch
+            .iter()
+            .map(|(_, content, _)| content.as_str())
+            .collect();
         let embeddings = match embed(&texts) {
             Ok(embeddings) => embeddings,
             Err(e) => {
@@ -338,9 +341,10 @@ pub fn embed_pending(
             continue;
         }
 
-        for ((chunk_id, _), embedding) in batch.iter().zip(embeddings) {
-            match store.store_embedding(*chunk_id, &embedding) {
-                Ok(()) => progress.embedded += 1,
+        for ((chunk_id, content, generation), embedding) in batch.iter().zip(embeddings) {
+            match store.store_embedding(*chunk_id, content, generation, &embedding) {
+                Ok(true) => progress.embedded += 1,
+                Ok(false) => progress.failed += 1,
                 Err(e) => {
                     eprintln!("\nFailed to store embedding for chunk {chunk_id}: {e}");
                     progress.failed += 1;
@@ -493,6 +497,65 @@ mod tests {
             (4, 0, 4)
         );
         assert_eq!(store.get_embedding_stats().unwrap(), (0, 4));
+    }
+
+    /// Content is captured before embedding; a re-index during inference must
+    /// reject that result instead of attaching it to the replacement chunk.
+    #[test]
+    fn stale_in_flight_embedding_is_rejected_after_content_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let note = vault.join("note.md");
+        std::fs::write(&note, "# Before\n\nOriginalStaleContent.\n").unwrap();
+        let store = Store::open_at(tmp.path().join("memory.sqlite")).unwrap();
+        let root = vault.to_string_lossy().to_string();
+        let collection = store.create_collection("t", &root).unwrap();
+        store.index(collection.id, &root).unwrap();
+        let pending = store.get_chunks_without_embeddings(None).unwrap();
+        assert_eq!(pending.len(), 1);
+
+        let stale = |texts: &[&str]| {
+            assert_eq!(texts, &[pending[0].1.as_str()]);
+            std::fs::write(&note, "# After\n\nReplacementStaleContent.\n").unwrap();
+            store.index(collection.id, &root).unwrap();
+            fake_embed(texts)
+        };
+        let progress = embed_pending(&store, &stale, None, |_, _| {}).unwrap();
+
+        assert_eq!(
+            (progress.attempted, progress.embedded, progress.failed),
+            (1, 0, 1)
+        );
+        assert_eq!(store.get_embedding_stats().unwrap(), (0, 1));
+        let replacement = store.get_chunks_without_embeddings(None).unwrap();
+        assert_eq!(replacement.len(), 1);
+        assert!(replacement[0].1.contains("ReplacementStaleContent"));
+    }
+
+    #[test]
+    fn stale_in_flight_embedding_is_rejected_after_same_content_recreation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let note = vault.join("note.md");
+        std::fs::write(&note, "# Note\n\nunchanged content\n").unwrap();
+        let store = Store::open_at(tmp.path().join("memory.sqlite")).unwrap();
+        let root = vault.to_string_lossy().to_string();
+        let collection = store.create_collection("t", &root).unwrap();
+        store.index(collection.id, &root).unwrap();
+        let stale = |texts: &[&str]| {
+            std::fs::remove_file(&note).unwrap();
+            store.index(collection.id, &root).unwrap();
+            std::fs::write(&note, "# Note\n\nunchanged content\n").unwrap();
+            store
+                .index_file(collection.id, note.to_str().unwrap())
+                .unwrap();
+            fake_embed(texts)
+        };
+        let progress = embed_pending(&store, &stale, None, |_, _| {}).unwrap();
+        assert_eq!((progress.embedded, progress.failed), (0, 1));
+        assert_eq!(store.get_embedding_stats().unwrap(), (0, 1));
     }
 
     /// The watcher sweeps on a timer forever. A sweep with nothing to do must

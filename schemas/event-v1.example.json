@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "namespace": "org.example.notes",
+  "source_id": "minutes-2026-09-14",
+  "session_id": "session-2026-09-14-001",
+  "event_id": "evt_01J8R6M4Q2N7T5V9K3W1X0Y6ZA",
+  "revision": 1,
+  "content_hash": "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+  "retained_payload_hash": "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+  "kind": "message",
+  "role": "user",
+  "lineage": {
+    "root_event_id": "evt_01J8R6M4Q2N7T5V9K3W1X0Y6ZA",
+    "parent_event_id": null,
+    "causation_id": null,
+    "correlation_id": "capture_2026_09_14_001",
+    "native": { "conversation_id": "meeting-2026-09-14", "message_id": "minutes-2026-09-14" }
+  },
+  "times": {
+    "occurred_at": null,
+    "ingested_at": "2026-09-14T10:42:03Z",
+    "source_time": null,
+    "source_time_status": "unknown"
+  },
+  "scope": {
+    "kind": "collection",
+    "id": "project-notes",
+    "audience": ["owner"]
+  },
+  "content": {
+    "blocks": [
+      { "type": "text", "value": "The Northstar release review is scheduled for 2026-10-02.", "media_type": "text/plain; charset=utf-8", "role": "user", "provenance": { "source": "meeting-notes" }, "fidelity": { "level": "normalized" } }
+    ],
+    "type": "text",
+    "value": "The Northstar release review is scheduled for 2026-10-02.",
+    "media_type": "text/plain; charset=utf-8"
+  },
+  "provenance": {
+    "source": "meeting-notes",
+    "source_id": "minutes-2026-09-14",
+    "ingestor": "recall-cli/1.0",
+    "actor": "user:local",
+    "transformations": ["markdown-extraction"]
+  },
+  "fidelity": {
+    "level": "normalized",
+    "losses": ["formatting"],
+    "confidence": 1.0,
+    "redactions": [],
+    "truncations": [],
+    "unavailable_fields": [],
+    "unavailable_artifacts": []
+  },
+  "metadata": {
+    "source_format": "markdown"
+  }
+}

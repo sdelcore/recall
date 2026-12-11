@@ -25,3 +25,11 @@ jobs:
 
       - name: Build flake
         run: nix build . --print-build-logs
+
+      - name: Check Linux collector configuration
+        if: runner.os == 'Linux'
+        run: nix build .#checks.x86_64-linux.collector --print-build-logs
+
+      - name: Exercise hosted service and restore in a NixOS VM
+        if: runner.os == 'Linux'
+        run: nix build .#checks.x86_64-linux.hosted --print-build-logs

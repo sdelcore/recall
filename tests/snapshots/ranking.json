@@ -65,9 +65,9 @@
   "status current": [
     "decisions/datastore-postgres.md:2",
     "decisions/deploy-nixos.md:2",
-    "reference/rank-fusion.md:2",
-    "reference/local-embeddings.md:2",
-    "reference/sqlite-fts5.md:2"
+    "projects/aria-overview.md:2",
+    "projects/recall-overview.md:2",
+    "reference/rank-fusion.md:2"
   ],
   "thinkpad dock": [
     "archive/laptop-setup.md:6"

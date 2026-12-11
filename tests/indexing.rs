@@ -45,6 +45,45 @@ fn frontmatter_metadata_reaches_search_results() {
                 && r["status"] == "active"
         }));
 }
+/// Metadata-only edits must refresh fields exposed by search even when text stays identical.
+#[test]
+fn metadata_only_changes_reach_search_results() {
+    let sandbox = RecallSandbox::new();
+    let vault = tempdir().unwrap();
+    let note = vault.path().join("metadata.md");
+    std::fs::write(
+        &note,
+        "---\ndate: 2025-01-02\nstatus: draft\n---\n\n# Metadata\n\nUniqueMetadata token.\n",
+    )
+    .unwrap();
+    sandbox
+        .cmd()
+        .args(["collection", "add"])
+        .arg(vault.path())
+        .args(["--name", "notes"])
+        .assert()
+        .success();
+    sandbox.cmd().args(["index"]).assert().success();
+
+    std::fs::write(
+        &note,
+        "---\ndate: 2026-03-04\nstatus: active\n---\n\n# Metadata\n\nUniqueMetadata token.\n",
+    )
+    .unwrap();
+    sandbox.cmd().args(["index"]).assert().success();
+
+    sandbox
+        .cmd()
+        .args(["search", "UniqueMetadata", "--format", "json"])
+        .assert()
+        .success()
+        .stdout(predicate::function(|out: &str| {
+            let r = first_result(out);
+            r["date"] == "2026-03-04"
+                && r["date_source"] == "frontmatter"
+                && r["status"] == "active"
+        }));
+}
 
 #[test]
 fn undated_files_fall_back_to_mtime() {
@@ -127,6 +166,455 @@ fn re_indexing_forgets_a_deleted_file() {
         .stdout(predicate::function(|out: &str| {
             let v: serde_json::Value = serde_json::from_str(out).unwrap();
             v["file_count"] == 1 && v["orphans"]["chunks"] == 0 && v["healthy"] == true
+        }));
+}
+
+#[test]
+fn content_changes_reindex_with_equal_and_older_mtimes() {
+    let sandbox = RecallSandbox::new();
+    let vault = tempdir().unwrap();
+    let note = vault.path().join("mtime.md");
+    std::fs::write(&note, "# Original\n\nUniqueMtimeOld token.\n").unwrap();
+    sandbox
+        .cmd()
+        .args(["collection", "add"])
+        .arg(vault.path())
+        .args(["--name", "notes"])
+        .assert()
+        .success();
+    sandbox.cmd().args(["index"]).assert().success();
+
+    let indexed_mtime = std::fs::metadata(&note).unwrap().modified().unwrap();
+    for (token, timestamp) in [
+        ("UniqueMtimeEqual", indexed_mtime),
+        ("UniqueMtimeOlder", std::time::UNIX_EPOCH),
+    ] {
+        std::fs::write(&note, format!("# Changed\n\n{token} token.\n")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&note)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(timestamp))
+            .unwrap();
+        sandbox.cmd().args(["index"]).assert().success();
+        sandbox
+            .cmd()
+            .args(["search", token, "--format", "json"])
+            .assert()
+            .success()
+            .stdout(predicate::function(|out: &str| {
+                first_result(out)["snippet"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(token))
+            }));
+    }
+}
+#[test]
+fn renaming_a_file_removes_old_path_and_indexes_new_path() {
+    let sandbox = RecallSandbox::new();
+    let vault = tempdir().unwrap();
+    let old_path = vault.path().join("before.md");
+    std::fs::write(&old_path, "# Rename target\n\nUniqueRenameToken.\n").unwrap();
+    sandbox
+        .cmd()
+        .args(["collection", "add"])
+        .arg(vault.path())
+        .args(["--name", "notes"])
+        .assert()
+        .success();
+    sandbox.cmd().args(["index"]).assert().success();
+
+    std::fs::rename(&old_path, vault.path().join("after.md")).unwrap();
+    sandbox.cmd().args(["index"]).assert().success();
+
+    let output = sandbox
+        .cmd()
+        .args(["search", "UniqueRenameToken", "--format", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let results: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(results["results"].as_array().unwrap().len(), 1);
+    assert!(results["results"][0]["file"]
+        .as_str()
+        .unwrap()
+        .ends_with("after.md"));
+    sandbox
+        .cmd()
+        .args(["status", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::function(|out: &str| {
+            let v: serde_json::Value = serde_json::from_str(out).unwrap();
+            v["file_count"] == 1 && v["healthy"] == true
+        }));
+}
+/// Search JSON currently has no document identity fields. This contract test
+/// makes the required interface explicit: each result needs a stable `id` and
+/// content `revision` that survive reindexing and unambiguous renames.
+#[test]
+fn search_results_expose_stable_document_id_and_revision() {
+    let sandbox = RecallSandbox::new();
+    let vault = tempdir().unwrap();
+    let note = vault.path().join("identity.md");
+    std::fs::write(&note, "# Identity\n\nUniqueIdentityToken alpha.\n").unwrap();
+    sandbox
+        .cmd()
+        .args(["collection", "add"])
+        .arg(vault.path())
+        .args(["--name", "notes"])
+        .assert()
+        .success();
+    sandbox.cmd().args(["index"]).assert().success();
+
+    let first = sandbox
+        .cmd()
+        .args(["search", "UniqueIdentityToken", "--format", "json"])
+        .assert()
+        .success();
+    let first = first_result(std::str::from_utf8(&first.get_output().stdout).unwrap());
+    let id = first["id"].as_str().expect("result id field").to_owned();
+    let revision = first["revision"]
+        .as_str()
+        .expect("result revision field")
+        .to_owned();
+
+    sandbox.cmd().args(["index"]).assert().success();
+    let rebuilt = sandbox
+        .cmd()
+        .args(["search", "UniqueIdentityToken", "--format", "json"])
+        .assert()
+        .success();
+    let rebuilt = first_result(std::str::from_utf8(&rebuilt.get_output().stdout).unwrap());
+    assert_eq!(rebuilt["id"].as_str(), Some(id.as_str()));
+    assert_eq!(rebuilt["revision"].as_str(), Some(revision.as_str()));
+
+    std::fs::rename(&note, vault.path().join("renamed.md")).unwrap();
+    sandbox.cmd().args(["index"]).assert().success();
+    let renamed = sandbox
+        .cmd()
+        .args(["search", "UniqueIdentityToken", "--format", "json"])
+        .assert()
+        .success();
+    let renamed = first_result(std::str::from_utf8(&renamed.get_output().stdout).unwrap());
+    assert!(renamed["file"].as_str().unwrap().ends_with("/renamed.md"));
+    assert_eq!(renamed["id"].as_str(), Some(id.as_str()));
+    assert_eq!(renamed["revision"].as_str(), Some(revision.as_str()));
+}
+/// The identity manifest is separate from SQLite and must survive a cold
+/// database rebuild; only the temporary SQLite file is removed here.
+#[test]
+fn cold_database_rebuild_preserves_identity_through_rename() {
+    let sandbox = RecallSandbox::new();
+    let vault = tempdir().unwrap();
+    let note = vault.path().join("identity.md");
+    std::fs::write(&note, "# Identity\n\nUniqueColdIdentityToken alpha.\n").unwrap();
+    sandbox
+        .cmd()
+        .args(["collection", "add"])
+        .arg(vault.path())
+        .args(["--name", "notes"])
+        .assert()
+        .success();
+    sandbox.cmd().args(["index"]).assert().success();
+
+    let result = |sandbox: &RecallSandbox| {
+        let output = sandbox
+            .cmd()
+            .args(["search", "UniqueColdIdentityToken", "--format", "json"])
+            .assert()
+            .success();
+        first_result(std::str::from_utf8(&output.get_output().stdout).unwrap())
+    };
+    let first = result(&sandbox);
+    let id = first["id"].as_str().expect("document id").to_owned();
+    let revision = first["revision"].as_str().expect("revision").to_owned();
+
+    std::fs::remove_file(sandbox.db_path()).unwrap();
+    sandbox.cmd().args(["index"]).assert().success();
+    let rebuilt = result(&sandbox);
+    assert_eq!(rebuilt["id"].as_str(), Some(id.as_str()));
+    assert_eq!(rebuilt["revision"].as_str(), Some(revision.as_str()));
+
+    std::fs::rename(&note, vault.path().join("renamed.md")).unwrap();
+    sandbox.cmd().args(["index"]).assert().success();
+    let renamed = result(&sandbox);
+    assert!(renamed["file"].as_str().unwrap().ends_with("/renamed.md"));
+    assert_eq!(renamed["id"].as_str(), Some(id.as_str()));
+    assert_eq!(renamed["revision"].as_str(), Some(revision.as_str()));
+}
+
+/// Identical content at two paths is not sufficient evidence to attribute a
+/// rename to either file; indexing must leave both identities unclaimed.
+#[test]
+fn duplicate_paths_do_not_claim_a_unique_rename_identity() {
+    let sandbox = RecallSandbox::new();
+    let vault = tempdir().unwrap();
+    let original = vault.path().join("original.md");
+    let duplicate = vault.path().join("duplicate.md");
+    let content = "# Duplicate\n\nUniqueDuplicateIdentityToken shared.\n";
+    std::fs::write(&original, content).unwrap();
+    std::fs::write(&duplicate, content).unwrap();
+    sandbox
+        .cmd()
+        .args(["collection", "add"])
+        .arg(vault.path())
+        .args(["--name", "notes"])
+        .assert()
+        .success();
+    sandbox.cmd().args(["index"]).assert().success();
+
+    let before = sandbox
+        .cmd()
+        .args(["search", "UniqueDuplicateIdentityToken", "--format", "json"])
+        .assert()
+        .success();
+    let before: serde_json::Value =
+        serde_json::from_slice(&before.get_output().stdout).expect("json");
+    let mut ids_before: Vec<String> = before["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| result["id"].as_str().expect("result id").to_owned())
+        .collect();
+    ids_before.sort();
+    assert_ne!(ids_before[0], ids_before[1]);
+
+    std::fs::remove_file(&original).unwrap();
+    std::fs::write(vault.path().join("renamed.md"), content).unwrap();
+    sandbox.cmd().args(["index"]).assert().success();
+    let after = sandbox
+        .cmd()
+        .args(["search", "UniqueDuplicateIdentityToken", "--format", "json"])
+        .assert()
+        .success();
+    let after: serde_json::Value =
+        serde_json::from_slice(&after.get_output().stdout).expect("json");
+    assert_eq!(after["results"].as_array().unwrap().len(), 2);
+    let mut ids_after: Vec<String> = after["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| result["id"].as_str().expect("result id").to_owned())
+        .collect();
+    ids_after.sort();
+    assert_ne!(ids_after[0], ids_after[1]);
+    assert_eq!(ids_after, ids_before);
+}
+
+#[test]
+fn indexing_unchanged_content_preserves_file_state() {
+    let sandbox = RecallSandbox::new();
+    let vault = tempdir().unwrap();
+    let note = vault.path().join("stable.md");
+    std::fs::write(&note, "# Stable\n\nUniqueStableToken.\n").unwrap();
+    sandbox
+        .cmd()
+        .args(["collection", "add"])
+        .arg(vault.path())
+        .args(["--name", "notes"])
+        .assert()
+        .success();
+    sandbox.cmd().args(["index"]).assert().success();
+    rusqlite::Connection::open(sandbox.db_path())
+        .unwrap()
+        .execute("UPDATE files SET indexed_at = 1", [])
+        .unwrap();
+
+    let before = sandbox
+        .cmd()
+        .args(["status", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let before: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    sandbox.cmd().args(["index"]).assert().success();
+    let after = sandbox
+        .cmd()
+        .args(["status", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let after: serde_json::Value = serde_json::from_slice(&after).unwrap();
+    assert_eq!(after["last_indexed"], before["last_indexed"]);
+    assert_eq!(after["embedding_coverage"], before["embedding_coverage"]);
+}
+/// A multi-chunk note with unchanged content must not be recreated by index.
+#[test]
+fn indexing_unchanged_multi_chunk_note_avoids_reindex() {
+    let sandbox = RecallSandbox::new();
+    let vault = tempdir().unwrap();
+    let note = vault.path().join("stable.md");
+    let content: String = (0..4)
+        .map(|i| format!("# Section {i}\n\nUniqueStable{i} token.\n\n"))
+        .collect();
+    std::fs::write(&note, &content).unwrap();
+    sandbox
+        .cmd()
+        .args(["collection", "add"])
+        .arg(vault.path())
+        .args(["--name", "notes"])
+        .assert()
+        .success();
+    sandbox.cmd().args(["index"]).assert().success();
+    rusqlite::Connection::open(sandbox.db_path())
+        .unwrap()
+        .execute("UPDATE files SET indexed_at = 1", [])
+        .unwrap();
+
+    let before = sandbox
+        .cmd()
+        .args(["status", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let before: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    sandbox.cmd().args(["index"]).assert().success();
+    let after = sandbox
+        .cmd()
+        .args(["status", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let after: serde_json::Value = serde_json::from_slice(&after).unwrap();
+    assert_eq!(after["last_indexed"], before["last_indexed"]);
+    assert_eq!(after["file_count"], 1);
+    assert_eq!(after["chunk_count"], 4);
+}
+
+/// Empty files have no chunks, but still need a file row so a later nonempty
+/// write is discovered by content reconciliation.
+#[test]
+fn empty_file_is_indexed_then_updated() {
+    let sandbox = RecallSandbox::new();
+    let vault = tempdir().unwrap();
+    let note = vault.path().join("empty.md");
+    std::fs::write(&note, "").unwrap();
+    sandbox
+        .cmd()
+        .args(["collection", "add"])
+        .arg(vault.path())
+        .args(["--name", "notes"])
+        .assert()
+        .success();
+    sandbox.cmd().args(["index"]).assert().success();
+    sandbox
+        .cmd()
+        .args(["status", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::function(|out: &str| {
+            let v: serde_json::Value = serde_json::from_str(out).unwrap();
+            v["file_count"] == 1 && v["chunk_count"] == 0
+        }));
+
+    std::fs::write(&note, "# Arrived\n\nUniqueEmptyUpdate token.\n").unwrap();
+    sandbox.cmd().args(["index"]).assert().success();
+    sandbox
+        .cmd()
+        .args(["search", "UniqueEmptyUpdate", "--format", "json"])
+        .assert()
+        .success()
+        .stdout(predicate::function(|out: &str| {
+            first_result(out)["snippet"]
+                .as_str()
+                .is_some_and(|snippet| snippet.contains("UniqueEmptyUpdate"))
+        }));
+    sandbox
+        .cmd()
+        .args(["status", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::function(|out: &str| {
+            let v: serde_json::Value = serde_json::from_str(out).unwrap();
+            v["file_count"] == 1 && v["chunk_count"] == 1
+        }));
+}
+
+#[test]
+fn unavailable_collection_root_does_not_prune_other_available_collections() {
+    let sandbox = RecallSandbox::new();
+    let available = tempdir().unwrap();
+    let unavailable = tempdir().unwrap();
+    std::fs::write(
+        available.path().join("keep.md"),
+        "# Keep\n\nUniqueAvailableRoot.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        unavailable.path().join("missing.md"),
+        "# Missing\n\nUniqueUnavailableRoot.\n",
+    )
+    .unwrap();
+    for (root, name) in [
+        (available.path(), "available"),
+        (unavailable.path(), "unavailable"),
+    ] {
+        sandbox
+            .cmd()
+            .args(["collection", "add"])
+            .arg(root)
+            .args(["--name", name])
+            .assert()
+            .success();
+    }
+    sandbox.cmd().args(["index"]).assert().success();
+    std::fs::remove_file(unavailable.path().join("missing.md")).unwrap();
+    std::fs::remove_dir(unavailable.path()).unwrap();
+    sandbox.cmd().args(["index"]).assert().failure();
+    for token in ["UniqueAvailableRoot", "UniqueUnavailableRoot"] {
+        sandbox
+            .cmd()
+            .args(["search", token, "--format", "json"])
+            .assert()
+            .success()
+            .stdout(predicate::function(|out: &str| {
+                first_result(out)["snippet"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(token))
+            }));
+    }
+}
+
+#[test]
+fn unavailable_collection_root_does_not_prune_index() {
+    let sandbox = RecallSandbox::new();
+    let vault = tempdir().unwrap();
+    std::fs::write(
+        vault.path().join("keep.md"),
+        "# Keep\n\nUniqueRootGuard token.\n",
+    )
+    .unwrap();
+    sandbox
+        .cmd()
+        .args(["collection", "add"])
+        .arg(vault.path())
+        .args(["--name", "notes"])
+        .assert()
+        .success();
+    sandbox.cmd().args(["index"]).assert().success();
+    std::fs::remove_file(vault.path().join("keep.md")).unwrap();
+    std::fs::remove_dir(vault.path()).unwrap();
+    sandbox.cmd().args(["index"]).assert().failure();
+    sandbox
+        .cmd()
+        .args(["search", "UniqueRootGuard", "--format", "json"])
+        .assert()
+        .success()
+        .stdout(predicate::function(|out: &str| {
+            first_result(out)["snippet"]
+                .as_str()
+                .is_some_and(|s| s.contains("UniqueRootGuard"))
         }));
 }
 
@@ -344,6 +832,15 @@ fn search_date_bound_flags_are_wired_to_the_right_edges() {
         .concat(),
     );
     assert!(none.is_empty(), "{none:?}");
+    sandbox
+        .cmd()
+        .args(base)
+        .args(["--after", "2025-02-29"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "after must be a valid YYYY-MM-DD date",
+        ));
 }
 
 /// The indexer and the linter walk the same roots, so they must agree on what
@@ -378,7 +875,11 @@ fn the_indexer_and_the_linter_share_one_exclusion_list() {
         .args(["--name", "notes"])
         .assert()
         .success();
-    sandbox.cmd().args(["index"]).assert().success();
+    sandbox.cmd().args(["index"]).assert().success().stderr(
+        predicate::str::contains("Skipping sync conflict copy").and(predicate::str::contains(
+            "note.sync-conflict-20260101-ABCDEF.md",
+        )),
+    );
 
     // Only the real note is indexed.
     sandbox

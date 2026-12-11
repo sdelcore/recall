@@ -1,0 +1,58 @@
+{
+  "recall": {
+    "schema_version": 1,
+    "id": "mem_northstar_release_review",
+    "kind": "fact",
+    "scope": {
+      "kind": "collection",
+      "id": "project-notes",
+      "audience": ["owner"]
+    },
+    "lifecycle": "active",
+    "evidence": [
+      {
+        "kind": "asserted",
+        "source": "meeting-notes/2026-09-14.md",
+        "document_id": "doc_northstar_meeting_2026_09_14",
+        "document_revision": 3,
+        "event_id": "evt_01J8R6M4Q2N7T5V9K3W1X0Y6ZA",
+        "event_revision": 1,
+        "observed_at": "2026-09-14T10:42:03Z",
+        "quote": "The Northstar release review is scheduled for 2026-10-02.",
+        "uri": "meeting-notes/2026-09-14.md#release-review"
+      },
+      {
+        "kind": "derived",
+        "source": "meeting-notes/2026-09-14.md",
+        "document_id": "doc_northstar_meeting_2026_09_14",
+        "document_revision": 3,
+        "event_id": "evt_01J8R6M4Q2N7T5V9K3W1X0Y6ZA",
+        "event_revision": 1,
+        "observed_at": "2026-09-14T10:42:03Z",
+        "derivation": "Normalized the stated date to ISO 8601."
+      }
+    ],
+    "timestamps": {
+      "created_at": "2026-09-14T10:42:03Z",
+      "updated_at": "2026-09-14T11:00:00Z",
+      "valid_from": "2026-09-14T10:42:03Z",
+      "valid_until": null,
+      "review_after": "2026-10-01T09:00:00Z"
+    },
+    "verified_at": {
+      "at": "2026-09-14T11:00:00Z",
+      "source": "meeting-notes/2026-09-14.md",
+      "document_id": "doc_northstar_meeting_2026_09_14",
+      "document_revision": 3,
+      "event_id": "evt_01J8R6M4Q2N7T5V9K3W1X0Y6ZA",
+      "event_revision": 1
+    },
+    "supersedes": [],
+    "extension": {
+      "confidence": 0.98,
+      "extraction_method": "direct-quotation"
+    }
+  },
+  "date": "2026-09-14",
+  "tags": ["release", "northstar"]
+}

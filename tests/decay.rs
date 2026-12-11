@@ -93,6 +93,32 @@ fn decay_demotes_the_older_note_with_no_configuration() {
 }
 
 #[test]
+fn one_result_limit_applies_after_decay() {
+    let (sandbox, vault) = setup();
+    // A slightly stronger BM25 match still loses after the age penalty.
+    std::fs::write(
+        vault.path().join("old.md"),
+        "---\ndate: 2020-01-02\n---\n\n# Old\n\nquokka quokka archive.\n",
+    )
+    .unwrap();
+    sandbox.cmd().args(["index"]).assert().success();
+    let all = traces(&search_trace(&sandbox, "quokka"));
+    assert_eq!(all[0].0, "new.md");
+    assert!(
+        all[1].1["pre_decay_score"].as_f64().unwrap()
+            > all[0].1["pre_decay_score"].as_f64().unwrap()
+    );
+    let output = sandbox
+        .cmd()
+        .args(["search", "quokka", "--trace", "--limit", "1"])
+        .assert()
+        .success();
+    let result = traces(std::str::from_utf8(&output.get_output().stdout).unwrap());
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].0, "new.md");
+}
+
+#[test]
 fn decay_records_the_pre_decay_score() {
     let (sandbox, _vault) = setup();
     sandbox

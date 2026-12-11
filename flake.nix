@@ -61,9 +61,18 @@
         recall = import ./nix/home-manager.nix { inherit self; };
         default = recall;
       };
+      # NixOS module for optional HTTP and remote collector services.
+      nixosModules = rec {
+        recall-http = import ./nix/nixos.nix { inherit self; };
+        recall-collector = recall-http;
+        default = recall-http;
+      };
 
       checks = forAllSystems (pkgs: {
         build = mkRecall pkgs;
+      } // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        collector = import ./nix/collector-check.nix { inherit nixpkgs; system = pkgs.stdenv.hostPlatform.system; };
+        hosted = import ./nix/hosted-check.nix { inherit pkgs; package = mkRecall pkgs; module = self.nixosModules.default; };
       });
 
       devShells = forAllSystems (pkgs: {

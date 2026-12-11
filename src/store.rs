@@ -1,9 +1,12 @@
+use crate::manifest::{Collection as ManifestCollection, Manifest};
 use anyhow::{Context, Result};
 use chrono::Utc;
+use rmcp::schemars::{self, JsonSchema};
 use rusqlite::{ffi::sqlite3_auto_extension, params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use zerocopy::AsBytes;
 
@@ -39,10 +42,26 @@ pub fn is_excluded(path: &str) -> bool {
     patterns.iter().any(|p| p.matches_with(path, opts))
 }
 
+pub(crate) fn warn_sync_conflict(path: &Path) {
+    if path.file_name().is_some_and(|name| {
+        name.to_string_lossy()
+            .to_ascii_lowercase()
+            .contains(".sync-conflict-")
+    }) {
+        eprintln!(
+            "Skipping sync conflict copy {}; resolve it in the vault before indexing",
+            path.display()
+        );
+    }
+}
+
 /// Search result from the memory store
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
     pub file_path: String,
+    /// Revision read in the same SQL statement as the excerpt.
+    #[serde(skip)]
+    pub(crate) indexed_revision: Option<String>,
     pub start_line: i64,
     pub end_line: i64,
     pub content: String,
@@ -53,7 +72,7 @@ pub struct SearchResult {
     /// declared date differently from a filesystem timestamp.
     pub date_source: Option<String>,
     pub section: Option<String>,
-    /// Frontmatter `status:`. Reported, never filtered on.
+    /// Frontmatter `status:`, used as an explicit note-view hint.
     pub status: Option<String>,
     /// Name of the collection that owns this chunk (None when constructed
     /// outside of a DB query, e.g. in a reranker test).
@@ -71,6 +90,26 @@ pub struct StoreStats {
     pub last_indexed: Option<String>,
 }
 
+/// Statistics for one collection, deliberately excluding its filesystem path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionStats {
+    pub name: String,
+    pub file_count: i64,
+    pub chunk_count: i64,
+    pub embedded_chunks: i64,
+    pub last_indexed: Option<String>,
+    pub root_available: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum, serde::Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteView {
+    #[default]
+    All,
+    Current,
+    History,
+}
+
 /// Search options for filtering
 #[derive(Default)]
 pub struct SearchOptions {
@@ -80,6 +119,9 @@ pub struct SearchOptions {
     pub before: Option<String>,
     /// Restrict results to a single collection (None = all collections)
     pub collection_id: Option<i64>,
+    /// Restrict results to these collections; an empty list denies all.
+    pub allowed_collection_ids: Option<Vec<i64>>,
+    pub view: NoteView,
 }
 
 /// A named collection: a root path that owns a set of indexed files.
@@ -131,7 +173,7 @@ const RRF_K: f64 = 60.0;
 /// capture on their own (e.g. pooling strategy, query instruction prefix) —
 /// same model name and width, but every stored vector is now incomparable
 /// with a freshly embedded one.
-const SCHEMA_VERSION: u32 = 5;
+const SCHEMA_VERSION: u32 = 6;
 /// Bump when the chunker's output would differ for unchanged input
 /// (block splitting, size cap, metadata extraction).
 const CHUNKER_VERSION: u32 = 3;
@@ -168,6 +210,9 @@ fn register_sqlite_vec() {
 }
 
 impl Store {
+    pub(crate) fn identity_database_path(&self) -> &std::path::Path {
+        &self.db_path
+    }
     /// Open or create the memory store
     pub fn open() -> Result<Self> {
         Self::open_at(Self::default_path()?)
@@ -185,15 +230,85 @@ impl Store {
         }
 
         let conn = Connection::open(&db_path).context("Failed to open database")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
 
         // Enable foreign keys for CASCADE to work
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
 
         let store = Store { conn, db_path };
+        let manifest_path = Manifest::path_for_database(&store.db_path);
+        let _lock = Manifest::lock(&manifest_path)?;
         store.check_index_fingerprint()?;
         store.init_schema()?;
-
+        if manifest_path.exists() {
+            let manifest = Manifest::load(&manifest_path)?;
+            store.reconcile_manifest(&manifest)?;
+        } else {
+            let legacy = store.list_collections()?;
+            let collections = legacy
+                .into_iter()
+                .map(|c| ManifestCollection {
+                    id: Manifest::id_for(&c.name, std::path::Path::new(&c.root_path)),
+                    name: c.name,
+                    root: PathBuf::from(c.root_path),
+                    description: c.description,
+                    half_life_days: c.half_life_days,
+                })
+                .collect();
+            let manifest = Manifest::new(collections)?;
+            manifest.save(&manifest_path)?;
+            store.reconcile_manifest(&manifest)?;
+        }
         Ok(store)
+    }
+    fn reconcile_manifest(&self, manifest: &Manifest) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let old = self.list_collections()?;
+        for current in &manifest.collections {
+            tx.execute(
+                "INSERT INTO collections(name,root_path,description,half_life_days,created_at) VALUES(?1,?2,?3,?4,?5) \
+                 ON CONFLICT(name) DO UPDATE SET root_path=excluded.root_path,description=excluded.description,half_life_days=excluded.half_life_days",
+                params![current.name, current.root.to_string_lossy(), current.description, current.half_life_days, Utc::now().timestamp()],
+            )?;
+        }
+        let names: Vec<&str> = manifest
+            .collections
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        for c in old
+            .into_iter()
+            .filter(|c| !names.contains(&c.name.as_str()))
+        {
+            tx.execute("DELETE FROM vec_embeddings WHERE rowid IN (SELECT id FROM chunks WHERE collection_id=?1)", params![c.id])?;
+            tx.execute("DELETE FROM collections WHERE id=?1", params![c.id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    fn mutate_manifest<T>(&self, f: impl FnOnce(&mut Manifest) -> Result<T>) -> Result<T> {
+        let path = Manifest::path_for_database(&self.db_path);
+        let _lock = Manifest::lock(&path)?;
+        let mut manifest = Manifest::load_or_empty(&path)?;
+        if !path.exists() {
+            let legacy = self.list_collections()?;
+            manifest = Manifest::new(
+                legacy
+                    .into_iter()
+                    .map(|c| ManifestCollection {
+                        id: Manifest::id_for(&c.name, std::path::Path::new(&c.root_path)),
+                        name: c.name,
+                        root: PathBuf::from(c.root_path),
+                        description: c.description,
+                        half_life_days: c.half_life_days,
+                    })
+                    .collect(),
+            )?;
+        }
+        let value = f(&mut manifest)?;
+        manifest.save(&path)?;
+        self.reconcile_manifest(&manifest)?;
+        Ok(value)
     }
 
     /// Drop the indexed data when [`index_fingerprint`] no longer matches what
@@ -210,6 +325,7 @@ impl Store {
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
+        self.conn.execute("INSERT OR IGNORE INTO config (key, value) VALUES ('embedding_generation', lower(hex(randomblob(16))))", [])?;
         let current = index_fingerprint();
         let stored: Option<String> = self
             .conn
@@ -240,6 +356,7 @@ impl Store {
                 chunk_count
             );
         }
+        let transaction = self.conn.unchecked_transaction()?;
         self.conn.execute_batch(
             "DROP TABLE IF EXISTS chunks; \
              DROP TABLE IF EXISTS files; \
@@ -250,6 +367,8 @@ impl Store {
             "INSERT OR REPLACE INTO config (key, value) VALUES (?1, ?2)",
             params![FINGERPRINT_KEY, current],
         )?;
+        self.conn.execute("UPDATE config SET value = lower(hex(randomblob(16))) WHERE key = 'embedding_generation'", [])?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -261,6 +380,35 @@ impl Store {
         let data_dir =
             dirs::data_local_dir().context("Could not determine local data directory")?;
         Ok(data_dir.join("recall").join("memory.sqlite"))
+    }
+
+    /// Local mutations share a lease; the HTTP service holds it exclusively.
+    pub fn writer_lease(hosted: bool) -> Result<std::fs::File> {
+        use rustix::fs::{flock, FlockOperation};
+        let db = Self::default_path()?;
+        let root = db
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(root)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join(".recall-writer.lock"))
+            .context("opening Recall writer lease")?;
+        let operation = if hosted {
+            FlockOperation::NonBlockingLockExclusive
+        } else {
+            FlockOperation::NonBlockingLockShared
+        };
+        match flock(&file, operation) {
+            Ok(()) => Ok(file),
+            Err(rustix::io::Errno::WOULDBLOCK) if hosted => anyhow::bail!("Recall data root already has an active writer"),
+            Err(rustix::io::Errno::WOULDBLOCK) => anyhow::bail!("Hosted Recall owns this data root; use authenticated HTTP or stop the service before local mutations"),
+            Err(error) => Err(error).context("acquiring Recall writer lease"),
+        }
     }
 
     /// Get the database path
@@ -310,6 +458,16 @@ impl Store {
                 FOREIGN KEY (collection_id) REFERENCES collections(id) ON DELETE CASCADE
             );
 
+            -- Content hash committed with each file's indexed chunks. Older
+            -- databases simply have no rows until files are reindexed.
+            CREATE TABLE IF NOT EXISTS indexed_revisions (
+                file_id INTEGER PRIMARY KEY,
+                collection_id INTEGER NOT NULL,
+                revision TEXT NOT NULL,
+                FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE,
+                FOREIGN KEY (collection_id) REFERENCES collections(id) ON DELETE CASCADE
+            );
+
             -- FTS5 for BM25 search
             CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks USING fts5(
                 content,
@@ -329,6 +487,18 @@ impl Store {
             CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
                 INSERT INTO fts_chunks(fts_chunks, rowid, content) VALUES('delete', old.id, old.content);
                 INSERT INTO fts_chunks(rowid, content) VALUES (new.id, new.content);
+            END;
+
+            -- Invalidate work captured before any chunk replacement, including
+            -- rowid reuse with identical content.
+            CREATE TRIGGER IF NOT EXISTS embedding_generation_insert AFTER INSERT ON chunks BEGIN
+                UPDATE config SET value = lower(hex(randomblob(16))) WHERE key = 'embedding_generation';
+            END;
+            CREATE TRIGGER IF NOT EXISTS embedding_generation_delete AFTER DELETE ON chunks BEGIN
+                UPDATE config SET value = lower(hex(randomblob(16))) WHERE key = 'embedding_generation';
+            END;
+            CREATE TRIGGER IF NOT EXISTS embedding_generation_update AFTER UPDATE ON chunks BEGIN
+                UPDATE config SET value = lower(hex(randomblob(16))) WHERE key = 'embedding_generation';
             END;
 
             -- Index configuration and state
@@ -401,6 +571,37 @@ impl Store {
         })
     }
 
+    /// Return counts only for explicitly allowed collection IDs.
+    pub fn get_scoped_stats(&self, allowed_collection_ids: &[i64]) -> Result<Vec<CollectionStats>> {
+        let mut stats = Vec::with_capacity(allowed_collection_ids.len());
+        for id in allowed_collection_ids {
+            let collection = self.conn.query_row(
+                "SELECT c.name, (SELECT COUNT(*) FROM files f WHERE f.collection_id=c.id),
+                        (SELECT COUNT(*) FROM chunks ch WHERE ch.collection_id=c.id),
+                        (SELECT COUNT(*) FROM chunks ch JOIN vec_embeddings v ON v.rowid=ch.id WHERE ch.collection_id=c.id),
+                        (SELECT MAX(indexed_at) FROM files f WHERE f.collection_id=c.id), c.root_path
+                 FROM collections c WHERE c.id=?1",
+                [id],
+                |row| Ok(CollectionStats {
+                    name: row.get(0)?,
+                    file_count: row.get(1)?,
+                    chunk_count: row.get(2)?,
+                    embedded_chunks: row.get(3)?,
+                    last_indexed: row.get::<_, Option<i64>>(4)?
+                        .and_then(|ts| chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0))
+                        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                    root_available: Path::new(&row.get::<_, String>(5)?).is_dir(),
+                }),
+            );
+            match collection {
+                Ok(collection) => stats.push(collection),
+                Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(stats)
+    }
+
     /// Search using FTS5 (BM25) with filters. The query is sanitized first
     /// (see [`sanitize_fts_query`]) so callers can pass natural language
     /// without worrying about FTS5 operator syntax.
@@ -424,11 +625,13 @@ impl Store {
                 c.section,
                 c.status,
                 col.name,
-                col.description
+                col.description,
+                ir.revision
             FROM fts_chunks
             JOIN chunks c ON c.id = fts_chunks.rowid
             JOIN files f ON f.id = c.file_id
             JOIN collections col ON col.id = c.collection_id
+            LEFT JOIN indexed_revisions ir ON ir.file_id = f.id AND ir.collection_id = f.collection_id
             WHERE fts_chunks MATCH ?
         "#,
         );
@@ -451,6 +654,7 @@ impl Store {
         let results = stmt.query_map(params_refs.as_slice(), |row| {
             Ok(SearchResult {
                 file_path: row.get(0)?,
+                indexed_revision: row.get(11)?,
                 start_line: row.get(1)?,
                 end_line: row.get(2)?,
                 content: row.get(3)?,
@@ -508,13 +712,21 @@ impl Store {
         Ok(ids)
     }
 
-    /// Store embedding for a chunk using sqlite-vec
-    pub fn store_embedding(&self, chunk_id: i64, embedding: &[f32]) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO vec_embeddings(rowid, embedding) VALUES (?1, ?2)",
-            params![chunk_id, embedding.as_bytes()],
+    /// Store only if both the chunk and index generation still match the job.
+    pub fn store_embedding(
+        &self,
+        chunk_id: i64,
+        content: &str,
+        generation: &str,
+        embedding: &[f32],
+    ) -> Result<bool> {
+        let changed = self.conn.execute(
+            "INSERT OR REPLACE INTO vec_embeddings(rowid, embedding) \
+             SELECT id, ?4 FROM chunks WHERE id = ?1 AND content = ?2 \
+             AND (SELECT value FROM config WHERE key = 'embedding_generation') = ?3",
+            params![chunk_id, content, generation, embedding.as_bytes()],
         )?;
-        Ok(())
+        Ok(changed != 0)
     }
 
     /// Chunks that have no vector yet, lowest id first.
@@ -527,9 +739,9 @@ impl Store {
     pub fn get_chunks_without_embeddings(
         &self,
         limit: Option<usize>,
-    ) -> Result<Vec<(i64, String)>> {
+    ) -> Result<Vec<(i64, String, String)>> {
         let mut stmt = self.conn.prepare(
-            r#"SELECT c.id, c.content
+            r#"SELECT c.id, c.content, (SELECT value FROM config WHERE key = 'embedding_generation')
                FROM chunks c
                WHERE c.id NOT IN (SELECT rowid FROM vec_embeddings)
                ORDER BY c.id
@@ -538,7 +750,11 @@ impl Store {
 
         let bound = limit.map_or(-1, |n| n as i64);
         let results = stmt.query_map([bound], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })?;
 
         let mut chunks = Vec::new();
@@ -566,63 +782,30 @@ impl Store {
         Ok((embedded_chunks, total_chunks))
     }
 
-    /// Vector search using sqlite-vec KNN, returning chunk IDs in rank order.
-    /// KNN cannot express the [`SearchOptions`] predicates, so we always ask
-    /// for a larger neighbourhood and prune it afterwards — still in rank
-    /// order — until `limit` survivors remain. Unconditionally: a "is anything
-    /// filtered?" shortcut has to restate `append_filters`'s field list by
-    /// hand, and a stale copy of that list silently drops a predicate.
+    /// Vector search using sqlite-vec scalar distance, returning authorized
+    /// chunk IDs in rank order. KNN caps its result set at 4096 before SQL
+    /// filters, which can omit authorized rows behind unrelated candidates.
     fn search_vector_chunk_ids(
         &self,
         query_embedding: &[f32],
         limit: usize,
         options: &SearchOptions,
     ) -> Result<Vec<i64>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT rowid FROM vec_embeddings WHERE embedding MATCH ?1 AND k = ?2")?;
-        let rows = stmt.query_map(
-            params![query_embedding.as_bytes(), (limit * 4) as i64],
-            |row| row.get::<_, i64>(0),
-        )?;
-        let mut ids: Vec<i64> = Vec::new();
-        for row in rows {
-            ids.push(row?);
-        }
-
-        if ids.is_empty() {
-            return Ok(ids);
-        }
-
-        let placeholders = vec!["?"; ids.len()].join(",");
-        let mut sql = format!(
-            "SELECT c.id FROM chunks c JOIN files f ON f.id = c.file_id \
-             WHERE c.id IN ({placeholders})"
+        let mut sql = String::from(
+            "SELECT v.rowid FROM vec_embeddings v \
+             JOIN chunks c ON c.id = v.rowid JOIN files f ON f.id = c.file_id \
+             WHERE 1",
         );
-        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = ids
-            .iter()
-            .map(|id| Box::new(*id) as Box<dyn rusqlite::ToSql>)
-            .collect();
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         append_filters(&mut sql, options, &mut params_vec);
-
-        let mut stmt = self.conn.prepare(&sql)?;
+        sql.push_str(" ORDER BY vec_distance_L2(v.embedding, ?) LIMIT ?");
+        params_vec.push(Box::new(query_embedding.as_bytes().to_vec()));
+        params_vec.push(Box::new(limit as i64));
         let params_refs: Vec<&dyn rusqlite::ToSql> =
             params_vec.iter().map(|p| p.as_ref()).collect();
-        let mut allowed: std::collections::HashSet<i64> = std::collections::HashSet::new();
-        for row in stmt.query_map(params_refs.as_slice(), |row| row.get::<_, i64>(0))? {
-            allowed.insert(row?);
-        }
-
-        let mut kept = Vec::with_capacity(limit);
-        for id in ids {
-            if allowed.contains(&id) {
-                kept.push(id);
-                if kept.len() == limit {
-                    break;
-                }
-            }
-        }
-        Ok(kept)
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_refs.as_slice(), |row| row.get::<_, i64>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Hybrid search combining BM25 and vector search using Reciprocal Rank
@@ -640,6 +823,7 @@ impl Store {
         options: &SearchOptions,
     ) -> Result<Vec<(SearchResult, SearchTrace)>> {
         let candidate_count = limit * 3;
+        let transaction = self.conn.unchecked_transaction()?;
         let k = RRF_K;
 
         let bm25_ranked = self.search_fts_chunk_ids(query, candidate_count, options)?;
@@ -689,6 +873,7 @@ impl Store {
             };
             out.push((result, trace));
         }
+        transaction.commit()?;
         Ok(out)
     }
 
@@ -724,15 +909,17 @@ impl Store {
         let result = self.conn.query_row(
             r#"SELECT f.file_path, c.start_line, c.end_line, c.content,
                       c.date, c.date_source, c.section, c.status,
-                      col.name, col.description
+                      col.name, col.description, ir.revision
                FROM chunks c
                JOIN files f ON f.id = c.file_id
                JOIN collections col ON col.id = c.collection_id
+               LEFT JOIN indexed_revisions ir ON ir.file_id = f.id AND ir.collection_id = f.collection_id
                WHERE c.id = ?1"#,
             params![chunk_id],
             |row| {
                 Ok(SearchResult {
                     file_path: row.get(0)?,
+                    indexed_revision: row.get(10)?,
                     start_line: row.get(1)?,
                     end_line: row.get(2)?,
                     content: row.get(3)?,
@@ -774,145 +961,293 @@ impl Store {
         Ok(())
     }
 
-    /// Index a single file into the given collection.
-    pub fn index_file(&self, collection_id: i64, file_path: &str) -> Result<()> {
-        let path = std::path::Path::new(file_path);
-        if !path.exists() {
-            anyhow::bail!("File does not exist: {}", file_path);
+    /// Index a single file into its collection using an absolute stored path.
+    pub fn index_file(&self, file_collection_id: i64, file_path: &str) -> Result<()> {
+        let _scan_lock = Manifest::lock(self.db_path.with_extension("index-scan"))?;
+        let path = std::path::Path::new(file_path).canonicalize()?;
+        let root_path: String = self.conn.query_row(
+            "SELECT root_path FROM collections WHERE id = ?1",
+            [file_collection_id],
+            |row| row.get(0),
+        )?;
+        let root = std::path::Path::new(&root_path).canonicalize()?;
+        anyhow::ensure!(path.starts_with(&root), "File is outside collection root");
+        if is_excluded(file_path) || is_excluded(&path.to_string_lossy()) {
+            warn_sync_conflict(Path::new(file_path));
+            if path != Path::new(file_path) {
+                warn_sync_conflict(&path);
+            }
+            return Ok(());
         }
-
-        let metadata = std::fs::metadata(path)?;
-        let mtime = metadata
+        let relative = path
+            .strip_prefix(&root)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let bytes = std::fs::read(&path)?;
+        let content = std::str::from_utf8(&bytes)?;
+        self.index_content(file_collection_id, &path, content, &bytes)?;
+        let collection_name: String = self.conn.query_row(
+            "SELECT name FROM collections WHERE id = ?1",
+            [file_collection_id],
+            |row| row.get(0),
+        )?;
+        let manifest = Manifest::load(Manifest::path_for_database(&self.db_path))?;
+        let collection = manifest
+            .collections
+            .iter()
+            .find(|c| c.name == collection_name)
+            .context("Collection missing from manifest")?;
+        let identities =
+            crate::identity::IdentityStore::new(self.db_path.with_extension("identities.json"));
+        let expected_revision = identities.manifest_revision()?;
+        identities.reconcile_subtree(
+            &collection.id,
+            &relative,
+            &[crate::identity::SourceInput {
+                path: relative.clone(),
+                content: bytes,
+            }],
+            &expected_revision,
+        )?;
+        Ok(())
+    }
+    fn index_content(
+        &self,
+        collection_id: i64,
+        path: &std::path::Path,
+        content: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let mtime = std::fs::metadata(path)?
             .modified()?
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
-
-        let content = std::fs::read_to_string(path)?;
-        let chunks = crate::chunker::chunk_file(&content, file_path, mtime);
-
-        self.delete_embeddings_for_file(collection_id, file_path)?;
-
-        self.conn.execute("BEGIN", [])?;
-
+        let stored_path = path.to_string_lossy();
+        let revision = format!("{:x}", Sha256::digest(bytes));
+        let unchanged: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files f JOIN indexed_revisions r ON r.file_id = f.id AND r.collection_id = f.collection_id WHERE f.collection_id = ?1 AND f.file_path = ?2 AND f.mtime = ?3 AND r.revision = ?4)",
+            params![collection_id, stored_path, mtime, revision],
+            |row| row.get(0),
+        )?;
+        if unchanged {
+            return Ok(());
+        }
+        let chunks = crate::chunker::chunk_file(content, &stored_path, mtime);
+        let transaction = self.conn.unchecked_transaction()?;
+        self.delete_embeddings_for_file(collection_id, &stored_path)?;
         self.conn.execute(
             "DELETE FROM files WHERE collection_id = ?1 AND file_path = ?2",
-            params![collection_id, file_path],
+            params![collection_id, stored_path],
         )?;
-
-        self.conn.execute(
-            "INSERT INTO files (collection_id, file_path, mtime, indexed_at, chunk_count) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                collection_id,
-                file_path,
-                mtime,
-                Utc::now().timestamp(),
-                chunks.len() as i64
-            ],
-        )?;
-
+        self.conn.execute("INSERT INTO files (collection_id, file_path, mtime, indexed_at, chunk_count) VALUES (?1, ?2, ?3, ?4, ?5)", params![collection_id, stored_path, mtime, Utc::now().timestamp(), chunks.len() as i64])?;
         let file_id = self.conn.last_insert_rowid();
-
         for chunk in &chunks {
-            self.conn.execute(
-                r#"INSERT INTO chunks (file_id, collection_id, date, date_source, section, start_line, end_line, content, status)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"#,
-                params![
-                    file_id,
-                    collection_id,
-                    chunk.date,
-                    chunk.date_source,
-                    chunk.section,
-                    chunk.start_line,
-                    chunk.end_line,
-                    chunk.content,
-                    chunk.status,
-                ],
-            )?;
+            self.conn.execute(r#"INSERT INTO chunks (file_id, collection_id, date, date_source, section, start_line, end_line, content, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"#, params![file_id, collection_id, chunk.date, chunk.date_source, chunk.section, chunk.start_line, chunk.end_line, chunk.content, chunk.status])?;
         }
+        self.conn.execute(
+            "INSERT INTO indexed_revisions (file_id, collection_id, revision) VALUES (?1, ?2, ?3)",
+            params![file_id, collection_id, revision],
+        )?;
 
-        self.conn.execute("COMMIT", [])?;
+        transaction.commit()?;
         Ok(())
     }
 
-    /// Reconcile a collection with the directory it indexes: re-chunk every
-    /// markdown file whose mtime moved, then drop every indexed file that is
-    /// no longer on disk.
-    ///
-    /// There is deliberately only one of these. There used to be a "full" and
-    /// an "incremental" mode, and the only difference was that "full" dropped
-    /// the collection's rows first — which made it the only mode that removed
-    /// a deleted note's chunks. The CLI defaulted to full and the MCP tool and
-    /// watcher always ran incremental, so a note deleted from the vault stayed
-    /// searchable forever, silently, for whoever used the other front end.
-    /// Reconciling on every run makes deletion work everywhere and costs one
-    /// `Path::exists` per indexed file.
+    /// Index rows commit before identity reconciliation; stale scans may error after chunks change.
+    /// Do not cite search results from a failed indexing operation.
     pub fn index(&self, collection_id: i64, dir_path: &str) -> Result<()> {
-        self.index_directory(collection_id, dir_path)?;
-        self.prune_missing_files(collection_id)
+        self.index_subtree(collection_id, dir_path, "")
     }
 
-    /// Forget every file of this collection that has left the filesystem.
-    /// Chunks follow by `ON DELETE CASCADE`; embeddings live in a vec0 virtual
-    /// table with no foreign keys, so they are deleted explicitly first.
-    fn prune_missing_files(&self, collection_id: i64) -> Result<()> {
+    /// Reconcile a complete collection-relative subtree and preserve identities outside it.
+    pub fn index_subtree(&self, collection_id: i64, dir_path: &str, subtree: &str) -> Result<()> {
+        let _scan_lock = Manifest::lock(self.db_path.with_extension("index-scan"))?;
+        let collection_name: String = self.conn.query_row(
+            "SELECT name FROM collections WHERE id = ?1",
+            [collection_id],
+            |row| row.get(0),
+        )?;
+        let manifest = Manifest::load(Manifest::path_for_database(&self.db_path))?;
+        let collection = manifest
+            .collections
+            .iter()
+            .find(|c| c.name == collection_name)
+            .context("Collection missing from manifest")?;
+        let collection_root = collection.root.canonicalize()?;
+        let root = std::path::Path::new(dir_path).canonicalize()?;
+        anyhow::ensure!(
+            root.starts_with(&collection_root),
+            "Index path is outside collection root"
+        );
+        let identities =
+            crate::identity::IdentityStore::new(self.db_path.with_extension("identities.json"));
+        let expected_revision = identities.manifest_revision()?;
+        let scan = if subtree.is_empty() {
+            root.clone()
+        } else {
+            let relative = std::path::Path::new(subtree);
+            anyhow::ensure!(
+                !relative.is_absolute()
+                    && !relative.components().any(|c| matches!(
+                        c,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )),
+                "Subtree must be collection-relative"
+            );
+            collection_root.join(relative).canonicalize()?
+        };
+        anyhow::ensure!(
+            scan.starts_with(&collection_root) && scan.is_dir(),
+            "Subtree is outside collection root or unavailable"
+        );
+        let subtree = scan
+            .strip_prefix(&collection_root)?
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_owned();
+        let mut inputs = Vec::new();
+        for entry in glob::glob(&format!("{}/**/*.md", scan.display()))? {
+            let entry = entry?;
+            if is_excluded(&entry.to_string_lossy()) {
+                warn_sync_conflict(&entry);
+                continue;
+            }
+            let path = entry.canonicalize()?;
+            anyhow::ensure!(
+                path.starts_with(&collection_root),
+                "Indexed file is outside collection root"
+            );
+            if is_excluded(&path.to_string_lossy()) {
+                warn_sync_conflict(&path);
+                continue;
+            }
+            let relative = path
+                .strip_prefix(&collection_root)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = std::fs::read(&path)?;
+            self.index_content(
+                collection_id,
+                &collection_root.join(&relative),
+                std::str::from_utf8(&bytes)?,
+                &bytes,
+            )?;
+            inputs.push(crate::identity::SourceInput {
+                path: relative,
+                content: bytes,
+            });
+        }
+        let reconcile =
+            identities.reconcile_subtree(&collection.id, &subtree, &inputs, &expected_revision);
+        if reconcile.is_err() {
+            for input in &inputs {
+                self.conn.execute("DELETE FROM indexed_revisions WHERE file_id = (SELECT id FROM files WHERE collection_id = ?1 AND file_path = ?2)", params![collection_id, collection_root.join(&input.path).to_string_lossy()])?;
+            }
+        }
+        reconcile?;
+        self.prune_scanned_files(collection_id, &collection_root, &scan)?;
+        Ok(())
+    }
+
+    fn prune_scanned_files(
+        &self,
+        collection_id: i64,
+        _root: &std::path::Path,
+        scan: &std::path::Path,
+    ) -> Result<()> {
         let mut stmt = self
             .conn
             .prepare("SELECT file_path FROM files WHERE collection_id = ?1")?;
         let indexed: Vec<String> = stmt
-            .query_map(params![collection_id], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .query_map([collection_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         drop(stmt);
-
-        for file_path in indexed {
-            if std::path::Path::new(&file_path).exists() {
+        let transaction = self.conn.unchecked_transaction()?;
+        for path in indexed {
+            let absolute = std::path::Path::new(&path);
+            if !absolute.starts_with(scan) || absolute.exists() {
                 continue;
             }
-            self.delete_embeddings_for_file(collection_id, &file_path)?;
+            self.delete_embeddings_for_file(collection_id, &path)?;
             self.conn.execute(
                 "DELETE FROM files WHERE collection_id = ?1 AND file_path = ?2",
-                params![collection_id, file_path],
+                params![collection_id, path],
             )?;
         }
+        transaction.commit()?;
         Ok(())
     }
 
-    /// Index all markdown files in a directory into a collection
-    fn index_directory(&self, collection_id: i64, dir_path: &str) -> Result<()> {
-        let pattern = format!("{}/**/*.md", dir_path);
+    pub fn search_result_identity(
+        &self,
+        hit: &SearchResult,
+    ) -> Result<Option<crate::identity::SourceDocument>> {
+        let (Some(collection), Some(revision)) = (&hit.collection_name, &hit.indexed_revision)
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .document_identity(collection, &hit.file_path)?
+            .filter(|doc| &doc.revision == revision))
+    }
 
-        for entry in glob::glob(&pattern)? {
-            let path = entry?;
-            let path_str = path.to_string_lossy().to_string();
-
-            if is_excluded(&path_str) {
-                continue;
+    pub fn document_identity(
+        &self,
+        collection_name: &str,
+        file_path: &str,
+    ) -> Result<Option<crate::identity::SourceDocument>> {
+        let manifest = Manifest::load(Manifest::path_for_database(&self.db_path))?;
+        let collection = manifest
+            .collections
+            .iter()
+            .find(|c| c.name == collection_name)
+            .context("Collection missing from manifest")?;
+        let path = std::path::Path::new(file_path);
+        let relative = if path.is_absolute() {
+            let root = collection
+                .root
+                .canonicalize()
+                .unwrap_or_else(|_| collection.root.clone());
+            match path.strip_prefix(&root) {
+                Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
+                Err(_) => self.conn.query_row("SELECT file_path FROM files WHERE collection_id = (SELECT id FROM collections WHERE name = ?1) AND file_path = ?2", params![collection_name, file_path], |row| row.get(0))?,
             }
-
-            let metadata = std::fs::metadata(&path)?;
-            let mtime = metadata
-                .modified()?
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs() as i64;
-
-            let needs_index = self
-                .conn
-                .query_row(
-                    "SELECT mtime FROM files WHERE collection_id = ?1 AND file_path = ?2",
-                    params![collection_id, &path_str],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map(|stored_mtime| stored_mtime < mtime)
-                .unwrap_or(true);
-
-            if needs_index {
-                if let Err(e) = self.index_file(collection_id, &path_str) {
-                    eprintln!("Warning: Failed to index {}: {}", path_str, e);
-                }
-            }
+        } else {
+            path.to_string_lossy().replace('\\', "/")
+        };
+        let identities =
+            crate::identity::IdentityStore::new(self.db_path.with_extension("identities.json"));
+        let document = identities
+            .documents(&collection.id)?
+            .into_iter()
+            .find(|doc| doc.path == relative);
+        let Some(document) = document else {
+            return Ok(None);
+        };
+        let indexed_path = collection
+            .root
+            .join(&relative)
+            .to_string_lossy()
+            .into_owned();
+        let stored_revision: Option<String> = self.conn.query_row(
+            "SELECT r.revision FROM indexed_revisions r JOIN files f ON f.id = r.file_id \
+             WHERE f.collection_id = (SELECT id FROM collections WHERE name = ?1) AND f.file_path = ?2",
+            params![collection_name, indexed_path],
+            |row| row.get(0),
+        ).optional()?;
+        let current_revision =
+            crate::evidence::read_note_bytes(&collection.root, Path::new(&relative))
+                .ok()
+                .map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+        if stored_revision.as_deref() != Some(document.revision.as_str())
+            || current_revision.as_deref() != Some(document.revision.as_str())
+        {
+            return Ok(None);
         }
-
-        Ok(())
+        Ok(Some(document))
     }
 
     // ── Collection CRUD ───────────────────────────────────────────────────
@@ -921,20 +1256,22 @@ impl Store {
     /// `recall collection half-life` and `recall collection describe` are the
     /// only writers of those two columns.
     pub fn create_collection(&self, name: &str, root_path: &str) -> Result<Collection> {
-        let now = Utc::now().timestamp();
-        self.conn.execute(
-            "INSERT INTO collections (name, root_path, created_at) VALUES (?1, ?2, ?3)",
-            params![name, root_path, now],
-        )?;
-        let id = self.conn.last_insert_rowid();
-        Ok(Collection {
-            id,
-            name: name.to_string(),
-            root_path: root_path.to_string(),
-            description: None,
-            half_life_days: None,
-            created_at: now,
-        })
+        self.mutate_manifest(|manifest| {
+            anyhow::ensure!(
+                !manifest.collections.iter().any(|c| c.name == name),
+                "Collection already exists: {name}"
+            );
+            manifest.collections.push(ManifestCollection {
+                id: Manifest::id_for(name, std::path::Path::new(root_path)),
+                name: name.to_owned(),
+                root: PathBuf::from(root_path),
+                description: None,
+                half_life_days: None,
+            });
+            Ok(())
+        })?;
+        self.get_collection(name)?
+            .context("Collection missing after manifest projection")
     }
 
     pub fn list_collections(&self) -> Result<Vec<Collection>> {
@@ -989,11 +1326,13 @@ impl Store {
         name: &str,
         description: Option<&str>,
     ) -> Result<bool> {
-        let n = self.conn.execute(
-            "UPDATE collections SET description = ?1 WHERE name = ?2",
-            params![description, name],
-        )?;
-        Ok(n > 0)
+        self.mutate_manifest(|manifest| {
+            let Some(collection) = manifest.collections.iter_mut().find(|c| c.name == name) else {
+                return Ok(false);
+            };
+            collection.description = description.map(str::to_owned);
+            Ok(true)
+        })
     }
 
     /// Set or clear a collection's recency half-life (days). `None` clears it,
@@ -1004,28 +1343,26 @@ impl Store {
         name: &str,
         half_life_days: Option<f64>,
     ) -> Result<bool> {
-        let n = self.conn.execute(
-            "UPDATE collections SET half_life_days = ?1 WHERE name = ?2",
-            params![half_life_days, name],
-        )?;
-        Ok(n > 0)
+        self.mutate_manifest(|manifest| {
+            let Some(collection) = manifest.collections.iter_mut().find(|c| c.name == name) else {
+                return Ok(false);
+            };
+            collection.half_life_days = half_life_days;
+            Ok(true)
+        })
     }
 
     /// Remove a collection by name. Cascades to files and chunks; also drops
     /// embeddings (vec0 has no FK CASCADE).
     pub fn remove_collection(&self, name: &str) -> Result<bool> {
-        let cid = match self.get_collection(name)? {
-            Some(c) => c.id,
-            None => return Ok(false),
-        };
-        self.conn.execute(
-            "DELETE FROM vec_embeddings WHERE rowid IN \
-             (SELECT id FROM chunks WHERE collection_id = ?1)",
-            params![cid],
-        )?;
-        self.conn
-            .execute("DELETE FROM collections WHERE id = ?1", params![cid])?;
-        Ok(true)
+        self.mutate_manifest(|manifest| {
+            let Some(collection) = manifest.collections.iter().find(|c| c.name == name) else {
+                return Ok(false);
+            };
+            let id = collection.id.clone();
+            manifest.remove(&id);
+            Ok(true)
+        })
     }
 
     /// Best-effort collection lookup by file path: returns the collection
@@ -1119,6 +1456,11 @@ fn append_filters(
     options: &SearchOptions,
     params: &mut Vec<Box<dyn rusqlite::ToSql>>,
 ) {
+    match options.view {
+        NoteView::All => {},
+        NoteView::Current => sql.push_str(" AND COALESCE(lower(trim(c.status)), '') NOT IN ('superseded', 'withdrawn', 'retracted', 'expired', 'archived', 'draft')"),
+        NoteView::History => sql.push_str(" AND lower(trim(c.status)) IN ('superseded', 'withdrawn', 'retracted', 'expired', 'archived', 'draft')"),
+    }
     if let Some(after) = &options.after {
         sql.push_str(" AND c.date >= ?");
         params.push(Box::new(after.clone()));
@@ -1130,6 +1472,19 @@ fn append_filters(
     if let Some(cid) = options.collection_id {
         sql.push_str(" AND c.collection_id = ?");
         params.push(Box::new(cid));
+    }
+    if let Some(ids) = &options.allowed_collection_ids {
+        if ids.is_empty() {
+            sql.push_str(" AND 0");
+        } else {
+            sql.push_str(" AND c.collection_id IN (");
+            sql.push_str(&vec!["?"; ids.len()].join(","));
+            sql.push(')');
+            params.extend(
+                ids.iter()
+                    .map(|id| Box::new(*id) as Box<dyn rusqlite::ToSql>),
+            );
+        }
     }
 }
 
@@ -1180,8 +1535,10 @@ mod tests {
         store.index(collection.id, &root).unwrap();
 
         let embedding = vec![0.1f32; crate::embedder::EMBEDDING_DIM];
-        for (chunk_id, _) in store.get_chunks_without_embeddings(None).unwrap() {
-            store.store_embedding(chunk_id, &embedding).unwrap();
+        for (chunk_id, content, generation) in store.get_chunks_without_embeddings(None).unwrap() {
+            store
+                .store_embedding(chunk_id, &content, &generation, &embedding)
+                .unwrap();
         }
         (dir, store, embedding)
     }
@@ -1235,6 +1592,31 @@ mod tests {
         assert_eq!(stats.file_count, 0);
         assert_eq!(reopened.get_embedding_stats().unwrap().0, 0);
         assert_eq!(reopened.list_collections().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn embedding_from_before_rebuild_cannot_attach_to_reused_chunk() {
+        let (dir, store, embedding) = indexed_store();
+        store
+            .conn
+            .execute("DELETE FROM vec_embeddings", [])
+            .unwrap();
+        let pending = store.get_chunks_without_embeddings(None).unwrap();
+        let (id, content, generation) = &pending[0];
+        store
+            .conn
+            .execute(
+                "UPDATE config SET value = 'old' WHERE key = ?1",
+                [FINGERPRINT_KEY],
+            )
+            .unwrap();
+        let rebuilt = Store::open_at(dir.path().join("memory.sqlite")).unwrap();
+        let collection = rebuilt.list_collections().unwrap().remove(0);
+        rebuilt.index(collection.id, &collection.root_path).unwrap();
+        assert!(!store
+            .store_embedding(*id, content, generation, &embedding)
+            .unwrap());
+        assert_eq!(rebuilt.get_embedding_stats().unwrap().0, 0);
     }
 
     /// A broken database must not read as an empty one. Both stat calls used
@@ -1301,7 +1683,14 @@ mod tests {
             .conn
             .execute_batch("DROP TABLE vec_embeddings;")
             .unwrap();
+        std::fs::write(&note, "# Changed\n\nreplacement text\n").unwrap();
         assert!(store.index_file(collection_id, &note).is_err());
+        let content: String = store.conn.query_row(
+            "SELECT ch.content FROM chunks ch JOIN files f ON f.id = ch.file_id WHERE f.collection_id = ?1 AND f.file_path = ?2 AND ch.content LIKE '%quokka zebra%'",
+            params![collection_id, note],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(content.contains("quokka zebra"));
     }
 
     #[test]
@@ -1372,5 +1761,174 @@ mod tests {
             .search_fts_filtered("quokka-zebra", 5, &SearchOptions::default())
             .expect("hyphenated query must not error");
         assert_eq!(results.len(), 2);
+    }
+    #[test]
+    fn vector_filter_finds_authorized_candidates_past_knn_cap() {
+        let (_dir, store, embedding) = indexed_store();
+        let unauthorized = store.create_collection("unrelated", "/unrelated").unwrap();
+        for index in 0..4100 {
+            let path = format!("/unrelated/{index}.md");
+            store.conn.execute(
+                "INSERT INTO files (collection_id, file_path, mtime, indexed_at, chunk_count) VALUES (?1, ?2, 0, 0, 1)",
+                params![unauthorized.id, path],
+            ).unwrap();
+            let file_id = store.conn.last_insert_rowid();
+            store.conn.execute(
+                "INSERT INTO chunks (file_id, collection_id, content, start_line, end_line) VALUES (?1, ?2, 'unrelated', 1, 1)",
+                params![file_id, unauthorized.id],
+            ).unwrap();
+            let chunk_id = store.conn.last_insert_rowid();
+            let generation: String = store
+                .conn
+                .query_row(
+                    "SELECT value FROM config WHERE key = 'embedding_generation'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            store
+                .store_embedding(chunk_id, "unrelated", &generation, &embedding)
+                .unwrap();
+        }
+
+        let allowed_id = store.list_collections().unwrap()[0].id;
+        let ids = store
+            .search_vector_chunk_ids(
+                &embedding,
+                10,
+                &SearchOptions {
+                    allowed_collection_ids: Some(vec![allowed_id]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.iter().all(|id| store
+            .conn
+            .query_row(
+                "SELECT collection_id = ?1 FROM chunks WHERE id = ?2",
+                params![allowed_id, id],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()));
+    }
+    #[test]
+    fn index_uses_relative_paths_and_reconciles_subtrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vault");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::write(root.join("a/note.md"), "# A\n\nquokka\n").unwrap();
+        std::fs::write(root.join("b/note.md"), "# B\n\nzebra\n").unwrap();
+        let store = Store::open_at(dir.path().join("memory.sqlite")).unwrap();
+        let collection = store
+            .create_collection("test", root.to_str().unwrap())
+            .unwrap();
+        store.index(collection.id, root.to_str().unwrap()).unwrap();
+        let paths: Vec<String> = store
+            .conn
+            .prepare("SELECT file_path FROM files ORDER BY file_path")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            paths,
+            [
+                root.join("a/note.md").to_string_lossy(),
+                root.join("b/note.md").to_string_lossy()
+            ]
+        );
+        std::fs::write(root.join("a/note.md"), "# Changed\n\nmoose\n").unwrap();
+        store
+            .index_subtree(collection.id, root.to_str().unwrap(), "a")
+            .unwrap();
+        assert!(store
+            .document_identity("test", root.join("a/note.md").to_str().unwrap())
+            .unwrap()
+            .is_some());
+        assert!(store
+            .document_identity("test", root.join("b/note.md").to_str().unwrap())
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn document_identity_requires_matching_indexed_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vault");
+        std::fs::create_dir_all(&root).unwrap();
+        let note = root.join("note.md");
+        std::fs::write(&note, "# Before\n").unwrap();
+        let store = Store::open_at(dir.path().join("memory.sqlite")).unwrap();
+        let collection = store
+            .create_collection("test", root.to_str().unwrap())
+            .unwrap();
+        store.index(collection.id, root.to_str().unwrap()).unwrap();
+        let path = note.to_str().unwrap();
+        assert!(store.document_identity("test", path).unwrap().is_some());
+        let original = store
+            .search_fts_filtered("Before", 1, &SearchOptions::default())
+            .unwrap();
+        let original = &original[0];
+        assert!(store.search_result_identity(original).unwrap().is_some());
+
+        std::fs::write(&note, "# After\n").unwrap();
+        assert!(store.document_identity("test", path).unwrap().is_none());
+
+        store.index(collection.id, root.to_str().unwrap()).unwrap();
+        assert!(store.document_identity("test", path).unwrap().is_some());
+        assert!(original.content.contains("Before"));
+        assert!(store.search_result_identity(original).unwrap().is_none());
+        let updated = store
+            .search_fts_filtered("After", 1, &SearchOptions::default())
+            .unwrap();
+        assert!(store.search_result_identity(&updated[0]).unwrap().is_some());
+
+        store
+            .conn
+            .execute("DELETE FROM indexed_revisions", [])
+            .unwrap();
+        assert!(store.document_identity("test", path).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_identity_requires_a_directly_readable_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        let note = root.join("note.md");
+        std::fs::write(&note, "# Indexed\n").unwrap();
+        let store = Store::open_at(dir.path().join("memory.sqlite")).unwrap();
+        let collection = store
+            .create_collection("test", root.to_str().unwrap())
+            .unwrap();
+        store.index(collection.id, root.to_str().unwrap()).unwrap();
+        let path = note.to_str().unwrap();
+        assert!(store.document_identity("test", path).unwrap().is_some());
+        std::fs::rename(&note, root.join("renamed.md")).unwrap();
+        std::os::unix::fs::symlink("renamed.md", &note).unwrap();
+        assert!(store.document_identity("test", path).unwrap().is_none());
+    }
+
+    #[test]
+    fn index_rejects_subtrees_and_files_outside_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vault");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = dir.path().join("outside.md");
+        std::fs::write(&outside, "outside").unwrap();
+        let store = Store::open_at(dir.path().join("memory.sqlite")).unwrap();
+        let collection = store
+            .create_collection("test", root.to_str().unwrap())
+            .unwrap();
+        assert!(store
+            .index_subtree(collection.id, root.to_str().unwrap(), "../")
+            .is_err());
+        assert!(store
+            .index_file(collection.id, outside.to_str().unwrap())
+            .is_err());
     }
 }

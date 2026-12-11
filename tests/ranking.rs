@@ -406,6 +406,75 @@ fn write_ranking_vault(root: &Path) {
     }
 }
 
+/// Historical proposals, decisions, and speculation remain searchable evidence.
+#[test]
+fn historical_storage_evidence_remains_searchable() {
+    let sandbox = RecallSandbox::new();
+    let vault = tempdir().expect("vault tempdir");
+    let files = [
+        (
+            "decisions/storage-postgres-proposal.md",
+            "---\ndate: 2026-09-10\nstatus: proposed\n---\n\n# PostgreSQL proposal\nIn September, PostgreSQL was proposed as the storage engine.\n",
+        ),
+        (
+            "decisions/storage-sqlite-decision.md",
+            "---\ndate: 2026-10-10\nstatus: current\n---\n\n# SQLite decision\nIn October, SQLite was confirmed as the storage engine, replacing PostgreSQL.\n",
+        ),
+        (
+            "sessions/storage-postgres-speculation.md",
+            "---\ndate: 2026-11-10\n---\n\n# PostgreSQL speculation\nIn November, PostgreSQL was speculated about again as a storage engine, without confirmation.\n",
+        ),
+    ];
+    for (relative, body) in files {
+        let path = vault.path().join(relative);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, body).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    }
+    sandbox
+        .cmd()
+        .args(["collection", "add"])
+        .arg(vault.path())
+        .args(["--name", "history"])
+        .assert()
+        .success();
+    sandbox.cmd().args(["index"]).assert().success();
+
+    let output = sandbox
+        .cmd()
+        .args([
+            "search",
+            "storage engine",
+            "--format",
+            "json",
+            "--limit",
+            "5",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let json: serde_json::Value = serde_json::from_slice(&output).expect("search JSON");
+    let results = json["results"].as_array().expect("results array");
+    for path in [
+        "decisions/storage-postgres-proposal.md",
+        "decisions/storage-sqlite-decision.md",
+        "sessions/storage-postgres-speculation.md",
+    ] {
+        assert!(
+            results.iter().any(|result| result["file"]
+                .as_str()
+                .is_some_and(|file| file.ends_with(path))),
+            "historical evidence {path} missing from search results: {results:?}"
+        );
+    }
+    assert_eq!(
+        results.len(),
+        files.len(),
+        "search should reach all fixture notes: {results:?}"
+    );
+}
+
 fn diff(expected: &Ranking, actual: &Ranking) -> Vec<String> {
     let mut lines = Vec::new();
     for query in expected.keys().chain(actual.keys()).collect::<Vec<_>>() {

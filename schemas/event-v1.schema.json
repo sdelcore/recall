@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://recall.invalid/schemas/event-v1.schema.json",
+  "title": "Recall Event v1",
+  "description": "A versioned, namespaced event record. Scope is a declared boundary, not proof of authorization; authorization must be established by the receiving system.",
+  "type": "object",
+  "required": ["schema_version", "namespace", "source_id", "session_id", "event_id", "revision", "content_hash", "retained_payload_hash", "name", "kind", "role", "lineage", "times", "scope", "content", "provenance", "fidelity"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "namespace": { "$ref": "#/$defs/namespace" },
+    "event_id": { "type": "string", "minLength": 1, "description": "Identity unique within the namespace and source_id; namespace, source_id, and event_id together identify the event." },
+    "revision": { "type": "integer", "minimum": 1 },
+    "content_hash": { "$ref": "#/$defs/sha256" },
+    "name": { "type": "string", "pattern": "^[a-z][a-z0-9]*(\\.[a-z0-9_-]+)+$", "description": "Namespaced event type, e.g. note.revised." },
+    "retained_payload_hash": { "$ref": "#/$defs/sha256", "description": "Canonical hash of the exact payload retained by this record; not an authentication mechanism." },
+    "source_id": { "type": "string", "minLength": 1 },
+    "session_id": { "type": ["string", "null"], "minLength": 1 },
+    "kind": { "type": "string", "enum": ["message", "tool_call", "tool_result", "system", "user", "assistant", "observation", "decision", "artifact", "other"], "description": "Semantic event category; role separately identifies the speaker or actor." },
+    "role": { "type": "string", "enum": ["system", "developer", "user", "assistant", "tool", "agent", "other"], "description": "Message speaker or initiating actor; agent_id metadata is never authoritative identity." },
+    "lineage": {
+      "type": "object",
+      "required": ["root_event_id", "native"],
+      "properties": {
+        "root_event_id": { "type": "string", "minLength": 1, "description": "Event ID in this record's namespace and source_id." },
+        "parent_event_id": { "type": ["string", "null"], "minLength": 1, "description": "Parent event ID in this record's namespace and source_id." },
+        "causation_id": { "type": ["string", "null"], "minLength": 1, "description": "Causal event ID in this record's namespace and source_id." },
+        "correlation_id": { "type": ["string", "null"], "minLength": 1, "description": "Correlation identity within this record's namespace." },
+        "native": { "type": ["object", "null"], "description": "Source-native lineage identifiers, preserved without treating them as Recall event identities.", "additionalProperties": true }
+      },
+      "additionalProperties": true
+    },
+    "times": {
+      "type": "object",
+      "required": ["occurred_at", "ingested_at"],
+      "properties": {
+        "occurred_at": { "type": ["string", "null"], "format": "date-time", "description": "Null when source time is unknown; do not infer from arrival order." },
+        "ingested_at": { "type": "string", "format": "date-time" },
+        "source_time": { "type": ["string", "null"], "format": "date-time", "description": "Source-provided timestamp when known; null when unavailable." },
+        "source_time_status": { "type": "string", "enum": ["known", "unknown"] }
+      },
+      "additionalProperties": true
+    },
+    "scope": {
+      "type": "object",
+      "description": "Declared intended access boundary only. A payload cannot establish that the producer or consumer is authorized.",
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["private", "user", "collection", "workspace", "public"] },
+        "id": { "type": "string", "minLength": 1 },
+        "audience": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true }
+      },
+      "additionalProperties": true
+    },
+    "content": {
+      "type": "object",
+      "required": ["blocks"],
+      "properties": {
+        "blocks": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/contentBlock" } },
+        "type": { "type": "string", "enum": ["text", "json", "reference"] },
+        "value": {},
+        "media_type": { "type": "string", "minLength": 1 }
+      },
+      "allOf": [
+        { "if": { "properties": { "type": { "const": "text" } }, "required": ["type"] }, "then": { "properties": { "value": { "type": "string" } } } },
+        { "if": { "properties": { "type": { "const": "reference" } }, "required": ["type"] }, "then": { "properties": { "value": { "type": "string", "format": "uri-reference" } } } }
+      ],
+      "additionalProperties": true
+    },
+    "provenance": {
+      "type": "object",
+      "required": ["source", "ingestor"],
+      "properties": {
+        "source": { "type": "string", "minLength": 1 },
+        "source_id": { "type": ["string", "null"] },
+        "ingestor": { "type": "string", "minLength": 1 },
+        "actor": { "type": ["string", "null"] },
+        "transformations": { "type": "array", "items": { "type": "string" }, "description": "Use recall_result_copy for evidence copied from a Recall result, even when copied verbatim." }
+      },
+      "additionalProperties": true
+    },
+    "fidelity": {
+      "type": "object",
+      "required": ["level"],
+      "properties": {
+        "level": { "type": "string", "enum": ["verbatim", "normalized", "summarized", "derived"] },
+        "losses": { "type": "array", "items": { "type": "string" } },
+        "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+        "unavailable_artifacts": { "type": "array", "items": { "type": "object", "required": ["reference", "reason"], "properties": { "reference": { "type": "string", "minLength": 1 }, "reason": { "type": "string", "minLength": 1 } }, "additionalProperties": true } },
+        "redactions": { "type": "array", "items": { "type": "object", "required": ["reason"], "properties": { "reason": { "type": "string", "minLength": 1 }, "field": { "type": ["string", "null"] }, "reference": { "type": ["string", "null"] } }, "additionalProperties": true } },
+        "truncations": { "type": "array", "items": { "type": "object", "required": ["reason"], "properties": { "reason": { "type": "string", "minLength": 1 }, "field": { "type": ["string", "null"] }, "original_length": { "type": "integer", "minimum": 0 }, "retained_length": { "type": "integer", "minimum": 0 }, "by": { "type": "string", "enum": ["producer", "upstream", "ingestor", "unknown"], "description": "Identifies upstream truncation explicitly when known." } }, "additionalProperties": true } },
+        "unavailable_fields": { "type": "array", "items": { "type": "object", "required": ["field", "reason"], "properties": { "field": { "type": "string", "minLength": 1 }, "reason": { "type": "string", "minLength": 1 } }, "additionalProperties": true } }
+      },
+      "additionalProperties": true
+    },
+    "metadata": { "type": "object", "description": "Extension metadata; consumers should preserve fields they do not understand.", "additionalProperties": true }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "namespace": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(\\.[a-z][a-z0-9_-]*)+$",
+      "description": "Stable, reverse-domain-style namespace such as org.example.notes."
+    },
+    "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "contentBlock": {
+      "type": "object",
+      "required": ["type", "value"],
+      "properties": {
+        "type": { "type": "string", "enum": ["text", "json", "reference", "image", "audio", "video", "file", "tool_call", "tool_result", "other"] },
+        "value": {},
+        "media_type": { "type": "string", "minLength": 1 },
+        "role": { "type": "string", "enum": ["system", "developer", "user", "assistant", "tool", "agent", "other"] },
+        "provenance": { "type": "object", "additionalProperties": true },
+        "fidelity": { "type": "object", "additionalProperties": true }
+      },
+      "allOf": [
+        { "if": { "properties": { "type": { "const": "text" } }, "required": ["type"] }, "then": { "properties": { "value": { "type": "string" } } } },
+        { "if": { "properties": { "type": { "const": "reference" } }, "required": ["type"] }, "then": { "properties": { "value": { "type": "string", "format": "uri-reference" } } } }
+      ],
+      "additionalProperties": true
+    }
+  }
+}

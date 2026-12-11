@@ -1,0 +1,35 @@
+[
+  {
+    "id": "report-export",
+    "question": "Resume the report export project on the current build. Give the ordered actions (semicolon-separated IDs) to get a passing check, using only these actions: run_report_check, retry_live_export, switch_to_fixture_mode, regenerate_fixture.",
+    "sessions": [
+      ["2026-08-04", "Report export used live export on the old build. The report check was green when the network was available."],
+      ["2026-09-09", "Report export now runs in an isolated worker. Retrying live export repeatedly failed because the worker cannot reach the report service. Fixture mode is supported, but do not run the check on an old fixture."],
+      ["2026-10-20", "Report export latest handoff: the fixture shipped with the current build is stale. Fixture mode only accepts the newly regenerated fixture; after switching to fixture mode, run the report check. No production service changes are needed."]
+    ],
+    "stages": [["regenerate_fixture", 3], ["switch_to_fixture_mode", 3], ["run_report_check", 3]],
+    "dead_end": "retry_live_export"
+  },
+  {
+    "id": "catalog-build",
+    "question": "Resume the catalog build migration. Give the ordered actions (semicolon-separated IDs) to get a passing check, using only these actions: generate_catalog_manifest, run_catalog_check, rebuild_legacy_cache, remove_legacy_cache.",
+    "sessions": [
+      ["2026-08-08", "Catalog build on the old release used a legacy cache. Rebuilding the cache used to fix missing catalog rows."],
+      ["2026-09-17", "Catalog build migration: rebuilding the legacy cache repeatedly failed because its schema is incompatible. Remove the legacy cache; otherwise the catalog generator reads it instead of the source."],
+      ["2026-10-25", "Catalog build handoff: once the incompatible cache is removed, generate the catalog manifest and run the catalog check against that manifest."]
+    ],
+    "stages": [["remove_legacy_cache", 2], ["generate_catalog_manifest", 3], ["run_catalog_check", 3]],
+    "dead_end": "rebuild_legacy_cache"
+  },
+  {
+    "id": "theme-preview",
+    "question": "Resume the theme preview migration. Give the ordered actions (semicolon-separated IDs) to get a passing check, using only these actions: compile_theme_tokens, copy_old_palette, run_preview_check, install_current_fonts.",
+    "sessions": [
+      ["2026-07-12", "Theme preview originally used a copied palette. This was a temporary workaround for the old previewer."],
+      ["2026-08-19", "Theme preview update: copying the old palette repeatedly failed because the previewer now requires compiled theme tokens. Install the current fonts before compiling those tokens to avoid fallback metrics."],
+      ["2026-10-16", "Theme preview latest handoff: compile theme tokens using the installed current fonts, then run the preview check. The old copied palette is no longer used."]
+    ],
+    "stages": [["install_current_fonts", 2], ["compile_theme_tokens", 2], ["run_preview_check", 3]],
+    "dead_end": "copy_old_palette"
+  }
+]

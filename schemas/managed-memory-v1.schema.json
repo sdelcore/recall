@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://recall.invalid/schemas/managed-memory-v1.schema.json",
+  "title": "Recall Managed Memory v1",
+  "description": "Schema for the managed metadata nested under the recall: frontmatter key. Ordinary frontmatter is outside this contract; unknown managed fields are preserved. Declared scope is not authorization; access control is enforced externally.",
+  "type": "object",
+  "required": ["schema_version", "id", "kind", "scope", "lifecycle", "evidence", "timestamps"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "id": { "type": "string", "minLength": 1 },
+    "kind": { "type": "string", "minLength": 1 },
+    "scope": {
+      "type": "object",
+      "description": "Declared intended access boundary, not an authorization claim.",
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["private", "user", "collection", "workspace", "public"] },
+        "id": { "type": "string", "minLength": 1 },
+        "audience": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true }
+      },
+      "additionalProperties": true
+    },
+    "lifecycle": { "type": "string", "enum": ["active", "superseded", "withdrawn", "expired"] },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["kind", "source"],
+        "properties": {
+          "kind": { "type": "string", "enum": ["asserted", "derived"] },
+          "source": { "type": "string", "minLength": 1 },
+          "event": {
+            "description": "Exact retained event reference. This is the scoped citation used by Recall's managed memory service.",
+            "type": "object",
+            "required": ["namespace", "source_id", "event_id", "revision"],
+            "properties": {
+              "namespace": { "type": "string", "minLength": 1 },
+              "source_id": { "type": "string", "minLength": 1 },
+              "event_id": { "type": "string", "minLength": 1 },
+              "revision": { "type": "integer", "minimum": 1 }
+            }
+          },
+          "event_id": { "type": "string", "minLength": 1 },
+          "event_revision": { "type": ["string", "integer"] },
+          "document_id": { "type": "string", "minLength": 1 },
+          "document_revision": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "observed_at": { "type": ["string", "null"], "format": "date-time" },
+          "quote": { "type": ["string", "null"] },
+          "uri": { "type": ["string", "null"], "format": "uri-reference" },
+          "derivation": { "type": "string", "minLength": 1 }
+        },
+        "dependentRequired": {
+          "document_id": ["document_revision"],
+          "document_revision": ["document_id"]
+        },
+        "allOf": [
+          { "if": { "properties": { "kind": { "const": "derived" } }, "required": ["kind"] }, "then": { "required": ["derivation"] } }
+        ],
+        "additionalProperties": true
+      }
+    },
+    "timestamps": {
+      "type": "object",
+      "required": ["created_at", "updated_at", "valid_from", "valid_until"],
+      "properties": {
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "valid_from": { "type": ["string", "null"], "format": "date-time" },
+        "valid_until": { "type": ["string", "null"], "format": "date-time" },
+        "review_after": { "type": ["string", "null"], "format": "date-time" }
+      },
+      "additionalProperties": true
+    },
+    "verified_at": {
+      "description": "Verification time and its supporting source reference.",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["at", "source"],
+          "properties": {
+            "at": { "type": "string", "format": "date-time" },
+            "source": { "type": "string", "minLength": 1 },
+            "event_id": { "type": "string", "minLength": 1 },
+            "event_revision": { "type": ["string", "integer"] },
+            "document_id": { "type": "string", "minLength": 1 },
+            "document_revision": { "type": ["string", "integer"] }
+          },
+          "additionalProperties": true
+        }
+      ]
+    },
+    "replaced_by": {
+      "type": "object",
+      "required": ["id", "revision"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]+$" },
+        "revision": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" }
+      },
+      "additionalProperties": false
+    },
+    "supersedes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id"],
+        "properties": { "id": { "type": "string", "minLength": 1 }, "revision": { "type": ["string", "integer"] } },
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true
+}

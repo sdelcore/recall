@@ -5,14 +5,19 @@ edition = "2021"
 description = "Semantic memory search CLI with token-efficient retrieval"
 
 [dependencies]
+rmcp = { version = "=3.12.0", features = ["server", "macros", "schemars", "transport-io", "transport-streamable-http-server"] }
+axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 sqlite-vec = "0.1"
 zerocopy = { version = "0.7", features = ["derive"] }
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", features = ["json", "blocking"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+rustix = { version = "1.1", features = ["fs"] }
+getrandom = "0.2"
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 glob = "0.3"
@@ -37,3 +42,4 @@ hf-hub = { version = "0.4", default-features = false, features = ["ureq", "nativ
 assert_cmd = "2"
 tempfile = "3"
 predicates = "3"
+rmcp = { version = "=3.12.0", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }

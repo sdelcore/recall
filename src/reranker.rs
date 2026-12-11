@@ -254,6 +254,7 @@ mod tests {
     fn make_result(path: &str, content: &str, score: f64) -> SearchResult {
         SearchResult {
             file_path: path.into(),
+            indexed_revision: None,
             start_line: 1,
             end_line: 5,
             content: content.into(),

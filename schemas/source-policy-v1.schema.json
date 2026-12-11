@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://recall.invalid/schemas/source-policy-v1.schema.json",
+  "title": "Recall Source Policy v1",
+  "description": "Proposed policy describing permitted ingestion sources and handling. It does not establish authorization by itself.",
+  "type": "object",
+  "required": ["schema_version", "namespace", "sources"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "namespace": { "$ref": "event-v1.schema.json#/$defs/namespace" },
+    "sources": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/source" },
+      "minItems": 1
+    }
+  },
+  "$defs": {
+    "source": {
+      "type": "object",
+      "required": ["id", "namespace", "scope_mapping", "capture", "allowlist", "redaction", "limits"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "namespace": { "$ref": "event-v1.schema.json#/$defs/namespace" },
+        "scope_mapping": {
+          "type": "object",
+          "description": "Maps authenticated source scope identifiers to declared event scope. Mapping never grants access.",
+          "required": ["kind", "id_claim"],
+          "properties": {
+            "kind": { "enum": ["private", "user", "collection", "workspace", "public"] },
+            "id_claim": { "type": "string", "minLength": 1 },
+            "audience_claim": { "type": ["string", "null"] }
+          },
+          "additionalProperties": false
+        },
+        "capture": {
+          "type": "object",
+          "required": ["mode"],
+          "properties": {
+            "mode": { "enum": ["allow", "deny"] },
+            "event_names": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true }
+          },
+          "additionalProperties": false
+        },
+        "allowlist": {
+          "type": "array",
+          "description": "Allowed source fields or event names; unspecified content is not captured.",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "redaction": {
+          "type": "object",
+          "required": ["fields", "patterns"],
+          "properties": {
+            "fields": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
+            "patterns": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+          },
+          "additionalProperties": false
+        },
+        "limits": {
+          "type": "object",
+          "required": ["max_event_bytes", "max_events_per_batch"],
+          "properties": {
+            "max_event_bytes": { "type": "integer", "minimum": 1 },
+            "max_events_per_batch": { "type": "integer", "minimum": 1 },
+            "max_payload_bytes_per_batch": { "type": "integer", "minimum": 1 },
+            "retention_days": { "type": ["integer", "null"], "minimum": 1 }
+          },
+          "additionalProperties": false
+        },
+        "credential_refs": {
+          "type": "array",
+          "description": "Permitted identifiers/handles for credentials held outside policy and event data; never secret values.",
+          "items": { "$ref": "#/$defs/credential_ref" },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "credential_ref": {
+      "type": "object",
+      "required": ["provider", "ref"],
+      "properties": {
+        "provider": { "type": "string", "minLength": 1 },
+        "ref": { "type": "string", "minLength": 1, "description": "Opaque secret-manager reference, not a credential or secret." }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

@@ -10,12 +10,48 @@
 
 let
   cfg = config.programs.recall;
+  shQuote = lib.escapeShellArg;
+  externalPath = lib.types.addCheck lib.types.str (value:
+    value != "/nix/store" && !(lib.hasPrefix "/nix/store/" value));
 
   # `recall collection list --json` emits the Collection struct verbatim:
   # { id, name, root_path, description, half_life_days, created_at }.
   managedNames = builtins.attrNames cfg.collections;
 
-  shQuote = lib.escapeShellArg;
+  captureServices = lib.mapAttrs' (name: source: lib.nameValuePair "recall-capture-${name}" {
+    Unit = {
+      Description = "Capture ${name} into recall";
+      After = [ "default.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      Environment = [ "RECALL_DB_PATH=${cfg.dbPath}" ];
+      LoadCredential = lib.optional (source.remoteUrl != null) "token:${source.tokenFile}";
+      # The CLI requires credential files to have no group or world permissions.
+      UMask = "0077";
+      ExecStart = pkgs.writeShellScript "recall-capture-${name}" ''
+        exec ${cfg.package}/bin/recall capture \
+          --source-id ${shQuote source.sourceId} \
+          --namespace ${shQuote source.namespace} \
+          --collection ${shQuote source.collection} \
+          --tool ${shQuote source.tool} \
+          --policy ${shQuote source.policyPath} \
+          --spool ${shQuote source.spoolPath} \
+          ${lib.optionalString (source.remoteUrl != null) "--remote-url ${shQuote source.remoteUrl} --token-file \"$CREDENTIALS_DIRECTORY/token\" "}${lib.optionalString (source.checkpointPath != null) "--checkpoint ${shQuote source.checkpointPath} "}--format ${shQuote source.format} \
+          ${lib.optionalString (source.transcriptRoot != null) "--transcript-root ${shQuote source.transcriptRoot} "}${lib.optionalString source.directory "--directory "}${shQuote source.path}
+      '';
+    };
+  }) cfg.captureSources;
+
+  captureTimers = lib.mapAttrs' (name: source: lib.nameValuePair "recall-capture-${name}" {
+    Unit.Description = "Periodically capture ${name} into recall";
+    Timer = {
+      Unit = "recall-capture-${name}.service";
+      OnStartupSec = source.interval;
+      OnUnitInactiveSec = source.interval;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  }) cfg.captureSources;
 
   # One reconcile block per declared collection. `describe` and `half-life`
   # are set-or-replace and clear when given no value, so passing the option
@@ -129,6 +165,66 @@ in
         };
       });
     };
+    captureSources = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule {
+          options = {
+            path = lib.mkOption { type = externalPath; description = "Input file or explicitly enabled transcript directory, outside the Nix store."; };
+            format = lib.mkOption {
+              type = lib.types.enum [ "normalized" "omp" "claude" "claude-hook" "hermes" ];
+              description = "Input format accepted by `recall capture`.";
+            };
+            directory = lib.mkOption { type = lib.types.bool; default = false; description = "Reconcile direct JSONL children of an OMP or Claude transcript directory."; };
+            transcriptRoot = lib.mkOption { type = lib.types.nullOr externalPath; default = null; description = "Absolute authorized agent transcript directory; required for claude-hook."; };
+            sourceId = lib.mkOption { type = lib.types.str; description = "Authorized source identity."; };
+            namespace = lib.mkOption { type = lib.types.str; description = "Event namespace."; };
+            collection = lib.mkOption { type = lib.types.str; description = "Authorized collection name."; };
+            tool = lib.mkOption { type = lib.types.str; description = "Tool identity checked by the capture policy."; };
+            policyPath = lib.mkOption { type = externalPath; description = "Path to an external capture policy JSON file."; };
+            spoolPath = lib.mkOption { type = externalPath; description = "Writable path for the durable capture spool, outside the Nix store."; };
+            remoteUrl = lib.mkOption {
+              type = lib.types.nullOr (lib.types.addCheck lib.types.str (value:
+                builtins.match "https?://[^/@?#]+(/api/v1/ingest|/)?" value != null));
+              default = null;
+              description = "Remote Recall base URL without credentials, query, or fragment; HTTPS or loopback HTTP.";
+            };
+            tokenFile = lib.mkOption { type = lib.types.nullOr externalPath; default = null; description = "Private external file containing the remote bearer token, loaded as a systemd credential."; };
+            checkpointPath = lib.mkOption {
+              type = externalPath;
+              description = ''
+                Required durable reconciliation checkpoint. Store it outside the Nix store.
+              '';
+            };
+            interval = lib.mkOption {
+              type = lib.types.addCheck lib.types.str (value:
+                builtins.match "(0*[1-9][0-9]*([.]?[0-9]+)?|0*[0-9]+[.]?[0-9]*[1-9][0-9]*)(us|ms|s|min|h|d|w|m|y)" value != null
+              );
+              description = "Positive systemd time span between captures (for example `15min`).";
+            };
+          };
+        });
+      default = { };
+      description = ''
+        Opt-in explicitly configured capture inputs. Each named source gets a
+        oneshot service and user timer. Only configured paths are scanned;
+        policy and mutable state stay in external files.
+      '';
+      example = lib.literalExpression ''
+        {
+          session-a = {
+            path = "/var/lib/recall/session.jsonl";
+            format = "normalized";
+            sourceId = "session-a";
+            namespace = "sessions";
+            collection = "work";
+            tool = "collector";
+            policyPath = "/home/alice/.config/recall/capture-policy.json";
+            spoolPath = "/home/alice/.local/share/recall/session-a.spool";
+            checkpointPath = "/home/alice/.local/state/recall/session-a.checkpoint";
+            interval = "15min";
+          };
+        }
+      '';
+    };
 
     pruneUnmanagedCollections = lib.mkOption {
       type = lib.types.bool;
@@ -164,6 +260,13 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = lib.mapAttrsToList (name: source: {
+      assertion = builtins.match "[A-Za-z0-9][A-Za-z0-9_.-]*" name != null
+        && ((source.remoteUrl == null) == (source.tokenFile == null))
+        && (!source.directory || builtins.elem source.format [ "omp" "claude" ])
+        && ((source.format == "claude-hook") == (source.transcriptRoot != null));
+      message = "recall capture source ${name} needs a valid name, paired remote credentials, omp or claude format for directories, and transcriptRoot exactly for claude-hook";
+    }) cfg.captureSources;
     home.packages = [ cfg.package ];
 
     home.sessionVariables = envVars;
@@ -193,26 +296,23 @@ in
         ${lib.optionalString cfg.pruneUnmanagedCollections pruneBlock}
       '';
 
-    systemd.user.services.recall = lib.mkIf cfg.watch.enable {
-      Unit = {
-        Description = "recall vault watcher";
-        After = [ "graphical-session.target" ];
+    systemd.user.services = captureServices // {
+      recall = lib.mkIf cfg.watch.enable {
+        Unit = {
+          Description = "recall vault watcher";
+          After = [ "graphical-session.target" ];
+        };
+        Service = {
+          Type = "simple";
+          ExecStartPre = "${cfg.package}/bin/recall index";
+          ExecStart = "${cfg.package}/bin/recall watch";
+          Restart = "on-failure";
+          RestartSec = 10;
+          Environment = lib.mapAttrsToList (n: v: "${n}=${v}") envVars;
+        };
+        Install.WantedBy = [ "default.target" ];
       };
-      Service = {
-        Type = "simple";
-        # `recall watch` only reacts to changes. Index once first so a fresh
-        # machine converges without a manual step; subsequent runs skip
-        # unchanged files by mtime and cost almost nothing. Embedding is not
-        # run here — `recall watch` drains the backlog itself, in slices, so
-        # a cold vault's twenty minutes of forward passes do not sit in front
-        # of the watcher starting.
-        ExecStartPre = "${cfg.package}/bin/recall index";
-        ExecStart = "${cfg.package}/bin/recall watch";
-        Restart = "on-failure";
-        RestartSec = 10;
-        Environment = lib.mapAttrsToList (n: v: "${n}=${v}") envVars;
-      };
-      Install.WantedBy = [ "default.target" ];
     };
+    systemd.user.timers = captureTimers;
   };
 }

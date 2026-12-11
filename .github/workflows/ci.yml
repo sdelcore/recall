@@ -46,3 +46,11 @@ jobs:
       - name: Tests
         run: cargo test --locked --all-targets
         timeout-minutes: 10
+
+      - name: Offline held-out evaluation
+        run: |
+          python3 -B tests/fixtures/evaluation/live.py target/debug/recall --offline
+          python3 -B tests/fixtures/evaluation/test_live.py target/debug/recall
+          python3 -B tests/fixtures/evaluation/test_long_horizon.py target/debug/recall
+          python3 -B tests/fixtures/evaluation/test_autoresearch_pressure.py
+        timeout-minutes: 2

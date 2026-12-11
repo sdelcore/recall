@@ -22,6 +22,7 @@ pub struct Frontmatter {
     /// The `type:` key. Named `doc_type` because `type` is a Rust keyword.
     pub doc_type: Option<String>,
     pub aliases: Vec<String>,
+    pub id: Option<String>,
 }
 
 /// Scan a markdown document's leading frontmatter block. Returns an empty
@@ -75,6 +76,7 @@ pub fn parse(content: &str) -> Frontmatter {
             "status" => fm.status = non_empty(unquote(value)),
             "type" => fm.doc_type = non_empty(unquote(value)),
             "aliases" => fm.aliases = parse_inline_list(value),
+            "id" => fm.id = non_empty(unquote(value)),
             _ => {}
         }
     }
